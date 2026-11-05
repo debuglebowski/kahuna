@@ -18,7 +18,7 @@ import {
   parseKeyValuePairs,
 } from "../resolve.ts"
 import { type Api, makeRuntime } from "../transport.ts"
-import { postFile, readUpload } from "./attachment.ts"
+import { postFile, statUpload } from "../upload.ts"
 
 /** Open a client for this invocation and always dispose it. */
 const withApi = async <T>(f: (api: Api) => Promise<T>): Promise<T> => {
@@ -205,8 +205,9 @@ export const recordCommands: ReadonlyArray<Command> = [
             : undefined,
         })
         // `--file Attachments=./a.pdf` (repeatable; order kept). Every path is
-        // read and every property resolved BEFORE anything is uploaded, so a
-        // typo costs nothing.
+        // checked (exists, under the cap) and every property resolved BEFORE
+        // anything is uploaded, so a typo costs nothing. The bytes are streamed
+        // from disk at upload time, never held in memory.
         const uploads = parseKeyValuePairs(ctx.flags.file, "property=path").map(([name, path]) => {
           const field = findField(fields, name)
           if (field.kind !== "file") {
@@ -215,7 +216,7 @@ export const recordCommands: ReadonlyArray<Command> = [
               EXIT.usage,
             )
           }
-          return { field, path, bytes: readUpload(path) }
+          return { field, upload: statUpload(path) }
         })
         if (ctx.flags["dry-run"]) {
           note(
@@ -231,7 +232,7 @@ export const recordCommands: ReadonlyArray<Command> = [
         const files: Record<string, string[]> = {}
         const session = requireSession()
         for (const u of uploads) {
-          const { id } = await postFile(session, "/api/attachments/staged", u.path, u.bytes)
+          const { id } = await postFile(session, "/api/attachments/staged", u.upload)
           files[u.field.id] = [...(files[u.field.id] ?? []), id]
         }
         const created = await api.call((c) =>

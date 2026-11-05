@@ -21,7 +21,7 @@ import {
   type SidebarCondition,
   type SidebarViewBody,
   type TaskStatusCategory,
-  UPLOAD_FILENAME_HEADER,
+  uploadHeaders,
 } from "@kahunalabs/contract"
 import { Context, Effect, Layer, ManagedRuntime } from "effect"
 import { FetchHttpClient } from "effect/http"
@@ -104,7 +104,7 @@ export interface ReleaseInput {
  *  (`shared: false` hides it from org-scope widgets). Mirrors the engine's
  *  `UploadOwner` — the two upload routes take exactly one of these. */
 /**
- * The multipart upload route for an owner. `/api/records/`, NOT `/api/items/`:
+ * The upload route for an owner. `/api/records/`, NOT `/api/items/`:
  * the vocabulary rename moved the route (router.ts) and once left this call site
  * behind, so every upload from the app 404'd — a URL string is invisible to the
  * typechecker, hence a pure function with a test (api-upload.test.ts).
@@ -135,11 +135,7 @@ const postFile = async (url: string, file: File): Promise<Response> => {
   const res = await fetch(url, {
     method: "POST",
     body: file,
-    // No type known → no content-type, so the row's mimeType stays null as before.
-    headers: {
-      ...(file.type ? { "content-type": file.type } : {}),
-      [UPLOAD_FILENAME_HEADER]: encodeURIComponent(file.name),
-    },
+    headers: uploadHeaders(file),
   })
   if (!res.ok) {
     const body = (await res.json().catch(() => null)) as { error?: string } | null
@@ -860,7 +856,7 @@ export const api = {
   getActivity: (subjectId: string, limit?: number) =>
     call((c) => c.getActivity({ subjectId, limit })),
   // ── annotation layer: files ───────────────────────────────────────────────────
-  // Metadata via typed RPCs; the bytes ride plain HTTP (multipart up, binary
+  // Metadata via typed RPCs; the bytes ride plain HTTP (raw body up, binary
   // down — `uploadFile` / the URL helpers below).
   listFiles: (filter?: {
     recordId?: string

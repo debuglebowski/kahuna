@@ -1,5 +1,4 @@
-import { createWriteStream, readFileSync, statSync } from "node:fs"
-import { basename } from "node:path"
+import { createWriteStream } from "node:fs"
 import { Readable } from "node:stream"
 import { pipeline } from "node:stream/promises"
 import type { Field } from "@kahunalabs/contract"
@@ -10,13 +9,14 @@ import { note, printRows } from "../output.ts"
 import type { Command } from "../registry.ts"
 import { findField } from "../resolve.ts"
 import { type Api, makeRuntime } from "../transport.ts"
+import { postFile, statUpload } from "../upload.ts"
 
 /**
  * Attachments: metadata over RPC, bytes over plain HTTP.
  *
- * Upload is multipart to `/api/records/:id/attachments` (records) or
- * `/api/buckets/:id/attachments` (a Files widget's own bucket); download is a
- * binary GET. Neither can ride the RPC transport, so both are hand-rolled here
+ * Upload streams the raw file (see ../upload.ts) to `/api/records/:id/attachments`
+ * (records) or `/api/buckets/:id/attachments` (a Files widget's own bucket);
+ * download is a binary GET. Neither can ride the RPC transport, so both are hand-rolled here
  * with the same Origin header rest.ts sends.
  */
 const withApi = async <T>(f: (api: Api) => Promise<T>): Promise<T> => {
@@ -48,52 +48,6 @@ const fileFieldOf = (fields: ReadonlyArray<Field>, name: string): Field => {
     throw new CliError(`"${field.name}" is a ${field.kind} field, not a file property.`, EXIT.usage)
   }
   return field
-}
-
-/**
- * POST one file to an upload route (multipart) and return the stored row's id.
- * Shared by `attachment upload` and `record create --file` (which stages first).
- */
-export const postFile = async (
-  session: { host: string; cookie?: string | null },
-  path: string,
-  file: string,
-  bytes: Uint8Array,
-): Promise<{ id: string }> => {
-  const form = new FormData()
-  form.append("file", new Blob([new Uint8Array(bytes)]), basename(file))
-  const res = await fetch(`${session.host}${path}`, {
-    method: "POST",
-    body: form,
-    // The session cookie is attached by hand: never follow a redirect with it.
-    redirect: "manual",
-    headers: { cookie: session.cookie ?? "", origin: session.host },
-  }).catch((e: unknown) => {
-    throw new CliError(
-      `Cannot reach ${session.host} (${e instanceof Error ? e.message : String(e)}).`,
-      EXIT.failed,
-    )
-  })
-  if (!res.ok) {
-    const body = (await res.json().catch(() => null)) as { error?: string } | null
-    throw new CliError(
-      body?.error === "ATTACHMENT_TOO_LARGE"
-        ? `${basename(file)} is larger than the server accepts.`
-        : (body?.error ?? `Upload failed (HTTP ${res.status}).`),
-      exitCodeForStatus(res.status),
-    )
-  }
-  return (await res.json()) as { id: string }
-}
-
-/** Read a local file for upload, or fail with a usable message. */
-export const readUpload = (file: string): Uint8Array => {
-  try {
-    statSync(file)
-    return new Uint8Array(readFileSync(file))
-  } catch {
-    throw new CliError(`Cannot read ${file}.`, EXIT.notFound)
-  }
 }
 
 export const attachmentCommands: ReadonlyArray<Command> = [
@@ -172,13 +126,7 @@ export const attachmentCommands: ReadonlyArray<Command> = [
         throw new CliError("Pass --record OR --bucket, not both.", EXIT.usage)
       }
 
-      let bytes: Buffer
-      try {
-        bytes = readFileSync(file)
-        statSync(file)
-      } catch {
-        throw new CliError(`Cannot read ${file}.`, EXIT.notFound)
-      }
+      const upload = statUpload(file)
 
       const session = requireSession()
       // Resolve the property up front, so a typo fails before any bytes move —
@@ -189,7 +137,7 @@ export const attachmentCommands: ReadonlyArray<Command> = [
           : undefined
       if (ctx.flags["dry-run"]) {
         note(
-          `Would upload ${basename(file)} (${bytes.length} bytes)${field ? ` into "${field.name}"` : ""}.`,
+          `Would upload ${upload.name} (${upload.size} bytes)${field ? ` into "${field.name}"` : ""}.`,
         )
         return
       }
@@ -199,10 +147,9 @@ export const attachmentCommands: ReadonlyArray<Command> = [
         recordId
           ? `/api/records/${recordId}/attachments${field ? `?field=${encodeURIComponent(field.id)}` : ""}`
           : `/api/buckets/${bucketId}/attachments`,
-        file,
-        bytes,
+        upload,
       )
-      note(`Uploaded ${basename(file)}${field ? ` into "${field.name}"` : ""}.`)
+      note(`Uploaded ${upload.name}${field ? ` into "${field.name}"` : ""}.`)
     },
   },
   {

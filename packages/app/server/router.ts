@@ -58,6 +58,7 @@ import {
   posthogStatus,
   syncPosthogForRequest,
 } from "./posthog"
+import { fromBrowser } from "./rpcProtocol"
 import type { UseCaseResult } from "./runtime"
 import { clientIp, routeOf, securityEvent } from "./securityLog"
 import { logDenied, resolveOrg, resolveOwner, roleOf, runScoped } from "./session"
@@ -99,6 +100,12 @@ const tooLarge = (sizeBytes: number) =>
     { status: 413 },
   )
 
+/** Why a multipart upload was refused, worded for the client that sent it. */
+export const multipartRefusal = (browser: boolean): string =>
+  browser
+    ? "This page is out of date and uploads in a format the server no longer accepts. Reload the app."
+    : "This kahuna CLI uploads in a format the server no longer accepts. Run `kahuna cli update`."
+
 /**
  * The three upload routes, sharing everything but the owner. The body IS the
  * file (raw bytes, `content-type` = its type, filename in `x-file-name`) and is
@@ -112,13 +119,12 @@ const tooLarge = (sizeBytes: number) =>
 const uploadRoute = async (req: Request, owner: UploadOwner): Promise<Response> => {
   const declared = req.headers.get("content-length")
   if (declared !== null && Number(declared) > MAX_UPLOAD_BYTES) return tooLarge(Number(declared))
-  // The pre-streaming wire format. Only a browser tab still running an old build
-  // sends it; say so rather than storing the multipart framing as the file.
+  // The pre-streaming wire format. Only a stale client sends it — a browser tab on
+  // an old build, or a kahuna CLI ≤ 0.0.19 — so say which one to update rather
+  // than storing the multipart framing as the file. `error` is the text both old
+  // clients print verbatim.
   if (req.headers.get("content-type")?.toLowerCase().startsWith("multipart/form-data"))
-    return Response.json(
-      { error: "multipart uploads are not supported — reload the app" },
-      { status: 415 },
-    )
+    return Response.json({ error: multipartRefusal(fromBrowser(req)) }, { status: 415 })
   let filename = ""
   try {
     filename = decodeURIComponent(req.headers.get(UPLOAD_FILENAME_HEADER) ?? "").trim()

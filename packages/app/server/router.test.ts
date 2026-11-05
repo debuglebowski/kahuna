@@ -378,12 +378,20 @@ describe("attachment upload route (raw body, streamed)", () => {
     expect(b.pulled()).toBe(false)
   })
 
-  it("refuses a multipart body (a stale SPA) and a missing filename", async () => {
-    const multipart = await upload(new Headers(), randomUUID(), body(1).stream, {
-      "content-type": "multipart/form-data; boundary=x",
-      [UPLOAD_FILENAME_HEADER]: "a.txt",
-    })
-    expect(multipart?.status).toBe(415)
+  it("refuses a multipart body (a stale SPA or CLI) and a missing filename", async () => {
+    const multipart = (extra: Record<string, string>) =>
+      upload(new Headers(), randomUUID(), body(1).stream, {
+        "content-type": "multipart/form-data; boundary=x",
+        [UPLOAD_FILENAME_HEADER]: "a.txt",
+        ...extra,
+      })
+    // A browser (sec-fetch-site) is told to reload; anything else is the CLI.
+    const tab = await multipart({ "sec-fetch-site": "same-origin" })
+    expect(tab?.status).toBe(415)
+    expect(((await tab!.json()) as { error: string }).error).toMatch(/Reload the app/)
+    const cli = await multipart({ "sec-fetch-mode": "cors", "user-agent": "node" })
+    expect(cli?.status).toBe(415)
+    expect(((await cli!.json()) as { error: string }).error).toMatch(/kahuna cli update/)
     const nameless = await upload(new Headers(), randomUUID(), body(1).stream, {})
     expect(nameless?.status).toBe(400)
   })

@@ -40,7 +40,7 @@ export const clientRpcProtocol = (request: Request): number => {
 
 /** A browser sends `sec-fetch-site` on every fetch. Not `sec-fetch-mode`: Node's own
  *  fetch (undici, what the CLI runs on) sets that one too. */
-const fromBrowser = (request: Request): boolean => request.headers.has("sec-fetch-site")
+export const fromBrowser = (request: Request): boolean => request.headers.has("sec-fetch-site")
 
 export const protocolMismatchMessage = (client: number, browser: boolean): string => {
   const versions = `server speaks RPC protocol ${RPC_PROTOCOL_VERSION}, this ${browser ? "page" : "CLI"} speaks ${client}`

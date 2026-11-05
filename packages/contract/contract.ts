@@ -374,6 +374,20 @@ export const MAX_UPLOAD_BYTES = 100 * 1024 * 1024
  *  percent-encoded (`encodeURIComponent`) — header values are Latin-1. */
 export const UPLOAD_FILENAME_HEADER = "x-file-name"
 
+/**
+ * The headers of an upload request (body = the raw file) — the ONE spelling of
+ * the wire format, used by the SPA and the CLI alike so neither can drift from
+ * the other. No type → no `content-type`, and the row's mimeType stays null.
+ * Content-Length is the sender's business: a browser forbids setting it.
+ */
+export const uploadHeaders = (file: {
+  readonly name: string
+  readonly type?: string | null
+}): Record<string, string> => ({
+  ...(file.type ? { "content-type": file.type } : {}),
+  [UPLOAD_FILENAME_HEADER]: encodeURIComponent(file.name),
+})
+
 /** A file (the binary side of the annotation substrate). Bytes move over plain
  *  HTTP (raw body up, binary down — see server/router.ts); this is the metadata
  *  the RPCs list and mutate. Exactly one owner: `recordId` = the host lineage of a
