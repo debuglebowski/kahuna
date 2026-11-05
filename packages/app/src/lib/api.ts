@@ -11,10 +11,10 @@ import {
   type FieldKind,
   type GraphLayout,
   type GraphStyle,
-  KahunaRpcs,
   layerRpcProtocolHttp,
   MAX_UPLOAD_BYTES,
   type MentionTarget,
+  makeKahunaClient,
   type RecordViewLayout,
   type RecordViewPrefsBody,
   type RichTextEnvelope,
@@ -25,7 +25,7 @@ import {
 } from "@kahunalabs/contract"
 import { Context, Effect, Layer, ManagedRuntime } from "effect"
 import { FetchHttpClient } from "effect/http"
-import { RpcClient, RpcSerialization } from "effect/rpc"
+import { RpcSerialization } from "effect/rpc"
 
 export type {
   AccessActionName,
@@ -162,7 +162,7 @@ const ProtocolLive = layerRpcProtocolHttp({ url: "/api/rpc" }).pipe(
   Layer.provide(RpcSerialization.layerNdjson),
 )
 
-const makeClient = RpcClient.make(KahunaRpcs)
+const makeClient = makeKahunaClient
 type Client = Effect.Success<typeof makeClient>
 
 class ApiClient extends Context.Service<ApiClient, Client>()("kahuna/ApiClient") {}

@@ -16,10 +16,10 @@
  * slay-managed one; point API/ORIGIN at :3100/:5100 to verify the managed stack.
  */
 
-import { KahunaRpcs, layerRpcProtocolHttp } from "@kahunalabs/contract"
+import { layerRpcProtocolHttp, makeKahunaClient } from "@kahunalabs/contract"
 import { Context, Effect, Layer, ManagedRuntime } from "effect"
 import { FetchHttpClient } from "effect/http"
-import { RpcClient, RpcSerialization } from "effect/rpc"
+import { RpcSerialization } from "effect/rpc"
 import { auth } from "../server/auth"
 import { createUserDirect } from "../server/provision"
 import { provisionVerifyIdentity } from "./verify-session"
@@ -65,7 +65,7 @@ const clientFor = (cookie: string) => {
     Layer.provide(CookieFetch),
     Layer.provide(RpcSerialization.layerNdjson),
   )
-  const make = RpcClient.make(KahunaRpcs)
+  const make = makeKahunaClient
   type C = Effect.Success<typeof make>
   class Tag extends Context.Service<Tag, C>()(`verify/Api-${cookie.slice(0, 8)}`) {}
   const rt = ManagedRuntime.make(Layer.effect(Tag, make).pipe(Layer.provide(Protocol)))

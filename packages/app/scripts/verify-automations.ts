@@ -18,10 +18,10 @@
  * slay-managed one; point API/ORIGIN at :3100/:5100 to verify the managed stack.
  */
 
-import { KahunaRpcs, layerRpcProtocolHttp } from "@kahunalabs/contract"
+import { layerRpcProtocolHttp, makeKahunaClient } from "@kahunalabs/contract"
 import { Context, Effect, Layer, ManagedRuntime } from "effect"
 import { FetchHttpClient } from "effect/http"
-import { RpcClient, RpcSerialization } from "effect/rpc"
+import { RpcSerialization } from "effect/rpc"
 import { provisionVerifyIdentity } from "./verify-session"
 
 const API = process.env.API ?? "http://localhost:3199"
@@ -90,7 +90,7 @@ const ProtocolLive = layerRpcProtocolHttp({ url: `${API}/api/rpc` }).pipe(
   Layer.provide(CookieFetch),
   Layer.provide(RpcSerialization.layerNdjson),
 )
-const makeClient = RpcClient.make(KahunaRpcs)
+const makeClient = makeKahunaClient
 type Client = Effect.Success<typeof makeClient>
 class ApiClient extends Context.Service<ApiClient, Client>()("verify/ApiClient") {}
 const runtime = ManagedRuntime.make(

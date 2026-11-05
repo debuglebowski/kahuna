@@ -788,10 +788,20 @@ const HandlersLive = ServerRpcs.toLayer(
     // ── annotation layer: tasks ───────────────────────────────────────────────────
     // Create is open (assignee validated); edits/assign/status/archive/purge gate on
     // author/assignee/admin. Assignment also validates the new assignee's membership.
-    listTasks: ({ subjectId, assignee, statusId, dueBefore, dueAfter, includeArchived, limit }) =>
+    listTasks: ({
+      subjectId,
+      conceptId,
+      assignee,
+      statusId,
+      dueBefore,
+      dueAfter,
+      includeArchived,
+      limit,
+    }) =>
       as<ReadonlyArray<Task>>(
         uc.listTasks({
           subjectId,
+          conceptId,
           assignee,
           statusId,
           dueBefore,

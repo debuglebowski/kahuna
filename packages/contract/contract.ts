@@ -1,4 +1,4 @@
-import { Schema, SchemaTransformation } from "effect"
+import { Effect, Schema, SchemaTransformation } from "effect"
 import { HttpClient, HttpClientRequest } from "effect/http"
 import { Rpc, RpcClient, RpcGroup } from "effect/rpc"
 
@@ -609,6 +609,8 @@ export const SidebarCondition = Schema.Struct({
     "changedTo",
     "changedFrom",
   ]),
+  /** REQUIRED key: pass `null` for "no value", never `undefined` — the client
+   *  strips undefined keys (`stripUndefined`), and a missing key fails to encode. */
   value: Opaque,
 })
 export type SidebarCondition = typeof SidebarCondition.Type
@@ -1521,6 +1523,7 @@ export type AutomationTrigger = typeof AutomationTrigger.Type
 const SetFieldAction = Schema.Struct({
   kind: Schema.Literal("setField"),
   fieldId: Schema.String,
+  /** REQUIRED key: `null` clears, never `undefined` (see `SidebarCondition.value`). */
   value: Opaque,
 })
 const AddLabelAction = Schema.Struct({
@@ -2446,10 +2449,12 @@ export class KahunaRpcs extends RpcGroup.make(
   }),
   // ── annotation layer: tasks ───────────────────────────────────────────────────
   // Filter superset: per-record panel passes `subjectId`; global "My Tasks" passes
-  // assignee/status/due. Omit `subjectId` to query across all records.
+  // assignee/status/due. Omit `subjectId` for every task, attached or not;
+  // `null` = only tasks on NO record. `conceptId` = only tasks on that concept's records.
   Rpc.make("listTasks", {
     payload: {
       subjectId: Schema.optional(Schema.NullOr(Schema.String)),
+      conceptId: Schema.optional(Schema.String),
       assignee: Schema.optional(Schema.String),
       statusId: Schema.optional(Schema.String),
       dueBefore: Schema.optional(Schema.String),
@@ -3095,3 +3100,47 @@ export class KahunaRpcs extends RpcGroup.make(
     error: RpcError,
   }),
 ) {}
+
+// ── client ────────────────────────────────────────────────────────────────────
+
+/**
+ * `value` with every `undefined`-valued property removed, through nested plain
+ * objects and arrays. Anything else (Date, Uint8Array, class instances) is
+ * returned as-is.
+ *
+ * WHY: Effect 4's JSON codec encodes a PRESENT `undefined` property as `null`.
+ * Across this contract `null` is a real value — "clear it", "no subject" — and
+ * absence means "leave it" / "no filter". So `{ subjectId: undefined }` reached
+ * the server as "only tasks with NO record", and `task update --title x` sent
+ * `description: undefined` and wiped the description. TypeScript treats an
+ * undefined property as absent; stripping before encoding makes the wire agree.
+ *
+ * Consequence: a REQUIRED key holding `undefined` (only `Opaque`-typed ones can —
+ * `SidebarCondition.value`, `SetFieldAction.value`) is now missing and fails to
+ * encode, client-side, before anything is written. Pass `null` there.
+ */
+export const stripUndefined = <T>(value: T): T => {
+  if (Array.isArray(value)) return value.map(stripUndefined) as T
+  if (value === null || typeof value !== "object") return value
+  const proto = Object.getPrototypeOf(value)
+  if (proto !== Object.prototype && proto !== null) return value
+  const out: Record<string, unknown> = {}
+  for (const [k, v] of Object.entries(value)) if (v !== undefined) out[k] = stripUndefined(v)
+  return out as T
+}
+
+/**
+ * `RpcClient.make(KahunaRpcs)` with `stripUndefined` applied to every payload —
+ * the only way a client in this repo should be built (see `stripUndefined`).
+ */
+export const makeKahunaClient = Effect.map(RpcClient.make(KahunaRpcs), (client) => {
+  const wrapped: Record<string, unknown> = {}
+  for (const [tag, fn] of Object.entries(client as Record<string, unknown>)) {
+    wrapped[tag] =
+      typeof fn === "function"
+        ? (payload: unknown, ...rest: ReadonlyArray<unknown>) =>
+            (fn as (...a: ReadonlyArray<unknown>) => unknown)(stripUndefined(payload), ...rest)
+        : fn
+  }
+  return wrapped as typeof client
+})

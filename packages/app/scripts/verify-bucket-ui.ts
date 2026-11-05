@@ -8,10 +8,10 @@
  * slay-managed dev stack is left alone). Mirrors scripts/verify-intro-lab.ts. */
 import { spawn } from "node:child_process"
 import { rmSync } from "node:fs"
-import { KahunaRpcs, layerRpcProtocolHttp } from "@kahunalabs/contract"
+import { layerRpcProtocolHttp, makeKahunaClient } from "@kahunalabs/contract"
 import { Context, Effect, Layer, ManagedRuntime } from "effect"
 import { FetchHttpClient } from "effect/http"
-import { RpcClient, RpcSerialization } from "effect/rpc"
+import { RpcSerialization } from "effect/rpc"
 import { provisionVerifyIdentity } from "./verify-session"
 
 const CHROME = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
@@ -397,7 +397,7 @@ const ProtocolLive = layerRpcProtocolHttp({ url: `${API}/api/rpc` }).pipe(
   Layer.provide(CookieFetch),
   Layer.provide(RpcSerialization.layerNdjson),
 )
-const makeClient = RpcClient.make(KahunaRpcs)
+const makeClient = makeKahunaClient
 type Client = Effect.Success<typeof makeClient>
 class ApiClient extends Context.Service<ApiClient, Client>()("verify-ui/ApiClient") {}
 const runtime = ManagedRuntime.make(

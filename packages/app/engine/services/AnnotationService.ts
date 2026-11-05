@@ -24,6 +24,8 @@ import { TaskStatusService } from "./TaskStatusService"
 
 export interface ListTasksFilter {
   readonly subjectId?: string | null
+  /** Only tasks on records of this concept. */
+  readonly conceptId?: string
   readonly assignee?: string
   readonly statusId?: string
   readonly dueBefore?: string
@@ -668,6 +670,11 @@ export class AnnotationService extends Context.Service<AnnotationService>()(
               filter.subjectId === null
                 ? sql`subject_id IS NULL`
                 : sql`subject_id = ${filter.subjectId}`,
+            )
+          }
+          if (filter.conceptId !== undefined) {
+            clauses.push(
+              sql`subject_id IN (SELECT id FROM records WHERE org_id = ${orgId} AND concept_id = ${filter.conceptId})`,
             )
           }
           if (filter.assignee !== undefined) clauses.push(sql`assignee = ${filter.assignee}`)

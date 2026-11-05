@@ -1,11 +1,20 @@
 import { readFileSync } from "node:fs"
-import type { Label, RichTextEnvelope, Task, TaskPriority, TaskStatus } from "@kahunalabs/contract"
+import type {
+  Concept,
+  Label,
+  RichTextEnvelope,
+  Task,
+  TaskPriority,
+  TaskStatus,
+  TaskSubjectRef,
+} from "@kahunalabs/contract"
 import { requireSession, type Session } from "../config.ts"
 import { CliError, EXIT } from "../errors.ts"
 import { requireConfirmation, withVersion } from "../mutate.ts"
 import { note, printRows } from "../output.ts"
 import { matchMember } from "../people.ts"
 import type { Command } from "../registry.ts"
+import { findConcept } from "../resolve.ts"
 import { orgMembers, sessionUserId } from "../rest.ts"
 import { markdownToRichText } from "../richtext.ts"
 import { type Api, makeRuntime } from "../transport.ts"
@@ -125,11 +134,43 @@ const resolveLabels = (labels: ReadonlyArray<Label>, inputs: ReadonlyArray<strin
 const listFlag = (v: unknown): ReadonlyArray<string> =>
   Array.isArray(v) ? (v as string[]) : typeof v === "string" ? [v] : []
 
-const taskRow = (
+/** What a task's record shows as: its concept's name and its title. */
+export interface SubjectDisplay {
+  readonly concept: string
+  readonly label: string
+}
+
+/**
+ * Record id → concept + label, for every attached task in `tasks`. One batch call
+ * (`resolveTaskSubjects` caps at 1000 ids, above `listTasks`' 500 default), plus
+ * the concept catalogue for names. A record the caller cannot see comes back
+ * "(unavailable)" from the server rather than failing the list.
+ */
+export const subjectDisplays = (
+  tasks: ReadonlyArray<Task>,
+  refs: ReadonlyArray<TaskSubjectRef>,
+  concepts: ReadonlyArray<Concept>,
+): Map<string, SubjectDisplay> => {
+  const names = new Map(concepts.map((c) => [c.id, c.name]))
+  const byId = new Map(refs.map((r) => [r.subjectId, r]))
+  const out = new Map<string, SubjectDisplay>()
+  for (const t of tasks) {
+    if (!t.subjectId || out.has(t.subjectId)) continue
+    const ref = byId.get(t.subjectId)
+    out.set(t.subjectId, {
+      concept: (ref?.conceptId && names.get(ref.conceptId)) || "",
+      label: ref?.label ?? "(unavailable)",
+    })
+  }
+  return out
+}
+
+export const taskRow = (
   t: Task,
   statuses: ReadonlyArray<TaskStatus>,
   priorities: ReadonlyArray<TaskPriority>,
   labels: ReadonlyArray<Label>,
+  subjects: ReadonlyMap<string, SubjectDisplay> = new Map(),
 ): Record<string, unknown> => ({
   id: t.id,
   title: t.title,
@@ -142,7 +183,9 @@ const taskRow = (
   assignee: t.assignee ?? "",
   due: t.dueAt ?? "",
   snoozed: t.snoozedUntil ?? "",
-  record: t.subjectId ?? "",
+  concept: (t.subjectId && subjects.get(t.subjectId)?.concept) || "",
+  record: (t.subjectId && subjects.get(t.subjectId)?.label) || "",
+  recordId: t.subjectId ?? "",
   description: t.description?.text ?? "",
 })
 
@@ -155,17 +198,20 @@ const TASK_COLUMNS = [
   "assignee",
   "due",
   "snoozed",
+  "concept",
   "record",
 ]
 
 export const taskCommands: ReadonlyArray<Command> = [
   {
     path: "task list",
-    summary: "List tasks — yours, a record's, or everyone's",
+    summary: "List tasks — yours, a record's, a concept's, or everyone's",
     usage:
-      "task list [--record <id>] [--assignee <user|email|name|me>] [--status <name>] [--archived] [--limit n]",
+      "task list [--record <id>] [--concept <name>] [--assignee <user|email|name|me>] [--status <name>] [--archived] [--limit n]",
+    help: "Without --record/--concept, lists every task — on a record or not. --concept keeps only tasks on that concept's records.",
     options: {
       record: { type: "string" },
+      concept: { type: "string" },
       assignee: { type: "string" },
       status: { type: "string" },
       archived: { type: "boolean" },
@@ -181,9 +227,17 @@ export const taskCommands: ReadonlyArray<Command> = [
           ctx.flags.assignee !== undefined
             ? await resolveAssignee(session, ctx.flags.assignee as string, "filter")
             : undefined
+        const concepts = await api.call((c) => c.listConcepts({}))
+        const conceptId =
+          ctx.flags.concept !== undefined
+            ? findConcept(concepts, ctx.flags.concept as string).id
+            : undefined
         const tasks = await api.call((c) =>
           c.listTasks({
+            // Absent = every task, attached or not. NEVER null here: null means
+            // "only tasks on no record" (see stripUndefined in the contract).
             subjectId: ctx.flags.record as string | undefined,
+            conceptId,
             assignee,
             statusId,
             includeArchived: Boolean(ctx.flags.archived),
@@ -196,12 +250,16 @@ export const taskCommands: ReadonlyArray<Command> = [
         const labels = tasks.some((t) => t.labelIds.length > 0)
           ? await api.call((c) => c.listLabels({ includeArchived: true }))
           : []
+        const subjectIds = [...new Set(tasks.flatMap((t) => (t.subjectId ? [t.subjectId] : [])))]
+        const refs =
+          subjectIds.length > 0 ? await api.call((c) => c.resolveTaskSubjects({ subjectIds })) : []
+        const subjects = subjectDisplays(tasks, refs, concepts)
         printRows(
           ctx.format,
-          tasks.map((t) => taskRow(t, statuses, priorities, labels)),
-          // The description is a paragraph — it would wreck a table's widths.
-          // JSON and CSV carry it.
-          ctx.format === "table" ? TASK_COLUMNS : [...TASK_COLUMNS, "description"],
+          tasks.map((t) => taskRow(t, statuses, priorities, labels, subjects)),
+          // The description is a paragraph and the record id a uuid — both would
+          // wreck a table's widths. JSON and CSV carry them.
+          ctx.format === "table" ? TASK_COLUMNS : [...TASK_COLUMNS, "recordId", "description"],
         )
       })
     },

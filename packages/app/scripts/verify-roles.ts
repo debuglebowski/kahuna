@@ -13,10 +13,10 @@
  *   6. The effective-access report is self-serve for yourself, gated for others.
  */
 
-import { KahunaRpcs, layerRpcProtocolHttp } from "@kahunalabs/contract"
+import { layerRpcProtocolHttp, makeKahunaClient } from "@kahunalabs/contract"
 import { Context, Effect, Layer, ManagedRuntime } from "effect"
 import { FetchHttpClient } from "effect/http"
-import { RpcClient, RpcSerialization } from "effect/rpc"
+import { RpcSerialization } from "effect/rpc"
 import { auth } from "../server/auth"
 import { pool } from "../server/db"
 import { createUserDirect } from "../server/provision"
@@ -61,7 +61,7 @@ const clientFor = (cookie: string) => {
     Layer.provide(CookieFetch),
     Layer.provide(RpcSerialization.layerNdjson),
   )
-  const make = RpcClient.make(KahunaRpcs)
+  const make = makeKahunaClient
   type C = Effect.Success<typeof make>
   class Tag extends Context.Service<Tag, C>()(`verify/Roles-${cookie.slice(0, 12)}`) {}
   const rt = ManagedRuntime.make(Layer.effect(Tag, make).pipe(Layer.provide(Protocol)))

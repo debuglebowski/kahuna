@@ -1443,6 +1443,9 @@ export const listTasks = (filter: ListTasksFilter = {}): UC<ReadonlyArray<Task>>
     // gate of any kind.
     if (filter.subjectId) yield* assertSubjectReadable(filter.subjectId)
     else yield* assertAllowed("view", { type: "task" })
+    // A concept the caller may not read is NOT-FOUND, not an empty list — the
+    // same answer every other read path gives for it.
+    if (filter.conceptId) yield* (yield* ConceptService).getByIdForRead(filter.conceptId)
     const annotations = yield* AnnotationService
     return yield* annotations.listTasks(filter)
   })

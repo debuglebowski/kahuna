@@ -8,10 +8,10 @@
  * BASE/API default to the throwaway stack. SHOT=<path> saves a screenshot. */
 import { spawn } from "node:child_process"
 import { rmSync, unlinkSync, writeFileSync } from "node:fs"
-import { KahunaRpcs, layerRpcProtocolHttp } from "@kahunalabs/contract"
+import { layerRpcProtocolHttp, makeKahunaClient } from "@kahunalabs/contract"
 import { Context, Effect, Layer, ManagedRuntime } from "effect"
 import { FetchHttpClient } from "effect/http"
-import { RpcClient, RpcSerialization } from "effect/rpc"
+import { RpcSerialization } from "effect/rpc"
 import { newWidget } from "../src/lib/dashboards"
 import { provisionVerifyIdentity } from "./verify-session"
 
@@ -191,7 +191,7 @@ const CookieFetch = Layer.succeed(FetchHttpClient.Fetch, ((
   input: RequestInfo | URL,
   init?: RequestInit,
 ) => fetch(input, { ...init, headers: { ...(init?.headers ?? {}), cookie } })) as typeof fetch)
-const makeClient = RpcClient.make(KahunaRpcs)
+const makeClient = makeKahunaClient
 type Client = Effect.Success<typeof makeClient>
 class ApiClient extends Context.Service<ApiClient, Client>()("verify-file-actions/ApiClient") {}
 const runtime = ManagedRuntime.make(

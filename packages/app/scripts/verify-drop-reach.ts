@@ -13,10 +13,10 @@
  * alone. Reuses the bucket suite's setup shape. */
 import { spawn } from "node:child_process"
 import { rmSync, unlinkSync, writeFileSync } from "node:fs"
-import { KahunaRpcs, layerRpcProtocolHttp } from "@kahunalabs/contract"
+import { layerRpcProtocolHttp, makeKahunaClient } from "@kahunalabs/contract"
 import { Context, Effect, Layer, ManagedRuntime } from "effect"
 import { FetchHttpClient } from "effect/http"
-import { RpcClient, RpcSerialization } from "effect/rpc"
+import { RpcSerialization } from "effect/rpc"
 // The editor's own factory, so this tests the default a person actually gets.
 import { newWidget } from "../src/lib/dashboards"
 import { provisionVerifyIdentity } from "./verify-session"
@@ -412,7 +412,7 @@ const ProtocolLive = layerRpcProtocolHttp({ url: `${API}/api/rpc` }).pipe(
   Layer.provide(CookieFetch),
   Layer.provide(RpcSerialization.layerNdjson),
 )
-const makeClient = RpcClient.make(KahunaRpcs)
+const makeClient = makeKahunaClient
 type Client = Effect.Success<typeof makeClient>
 class ApiClient extends Context.Service<ApiClient, Client>()("verify-drop/ApiClient") {}
 const runtime = ManagedRuntime.make(

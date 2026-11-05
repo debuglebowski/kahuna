@@ -29,6 +29,16 @@ vi.mock("../transport.ts", () => {
       { id: "l-ops", name: "Ops" },
     ],
     listTasks: () => state.tasks,
+    listConcepts: () => [
+      { id: "c-vendor", slug: "vendor", name: "Vendor" },
+      { id: "c-asset", slug: "asset", name: "Asset" },
+    ],
+    resolveTaskSubjects: (p: { subjectIds: ReadonlyArray<string> }) =>
+      p.subjectIds.map((subjectId) =>
+        subjectId === "r-acme"
+          ? { subjectId, recordVersionId: "v1", label: "Acme AB", conceptId: "c-vendor" }
+          : { subjectId, recordVersionId: null, label: "(unavailable)", conceptId: null },
+      ),
   }
   const client = new Proxy(
     {},
@@ -268,6 +278,41 @@ describe("task commands", () => {
       const { err } = await capture(["task", "list", "--assignee", "u-gone"])
       expect(sent("listTasks")[0]).toMatchObject({ assignee: "u-gone" })
       expect(err).toContain('No member matches "u-gone"')
+    })
+
+    it("without --record, sends no subject (null would mean 'only tasks on no record')", async () => {
+      await capture(["task", "list", "--assignee", "me"])
+      const [payload] = sent("listTasks") as Array<Record<string, unknown>>
+      expect(payload?.subjectId).toBeUndefined()
+      expect(payload).toMatchObject({ assignee: "u-me" })
+    })
+
+    it("--concept sends the concept id", async () => {
+      await capture(["task", "list", "--concept", "vendor", "--assignee", "me"])
+      expect(sent("listTasks")[0]).toMatchObject({ conceptId: "c-vendor", assignee: "u-me" })
+    })
+
+    it("an unknown --concept fails before listing", async () => {
+      const { code } = await capture(["task", "list", "--concept", "nope"])
+      expect(code).toBe(EXIT.notFound)
+      expect(sent("listTasks")).toHaveLength(0)
+    })
+
+    it("shows each task's record as concept + label; JSON carries the record id", async () => {
+      state.tasks = [
+        task({ id: "t1", title: "On acme", subjectId: "r-acme" }),
+        task({ id: "t2", title: "Hidden", subjectId: "r-secret" }),
+        task({ id: "t3", title: "Loose", subjectId: null }),
+      ]
+      const table = await capture(["task", "list"])
+      expect(table.out).toMatch(/CONCEPT\s+RECORD/)
+      expect(table.out).toMatch(/Vendor\s+Acme AB/)
+      expect(table.out).toContain("(unavailable)")
+      expect(sent("resolveTaskSubjects")).toEqual([{ subjectIds: ["r-acme", "r-secret"] }])
+
+      const json = JSON.parse((await capture(["task", "list", "--json"])).out)
+      expect(json[0]).toMatchObject({ concept: "Vendor", record: "Acme AB", recordId: "r-acme" })
+      expect(json[2]).toMatchObject({ concept: "", record: "", recordId: "" })
     })
 
     it("shows priority and labels; JSON carries the description", async () => {
