@@ -89,6 +89,8 @@ a refused RPC shows up as `authz.denied`.
 | `config.task_status.*`, `config.task_priority.*`, `config.annotation_field.*` | `created`/`added`, `updated`, `archived`, `restored`, `reordered`. |
 | `automation.*` | `created`, `updated`, `archived`, `restored`, `deleted`. Automations write to everyone's records. |
 | `record.version.deleted` | Admin-gated deletion of a record version. |
+| `attachment.deleted` | A file deleted with all its versions' bytes. |
+| `attachment.version.deleted` | One file version's bytes deleted (the version stays as a tombstone). The version number is in the in-app event log. |
 
 Only the RPC name and the target id are logged, never names or values. `rpcAudit.test.ts` fails if an admin-gated RPC is added without being audited or declared a read, so this list cannot silently fall behind.
 

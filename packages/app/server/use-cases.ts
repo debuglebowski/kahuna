@@ -7,6 +7,7 @@ import {
   type AccessResource,
   type AccessResourceType,
   AccessRoleService,
+  type AddVersionInput,
   type AnnotationField,
   AnnotationFieldService,
   AnnotationService,
@@ -14,6 +15,7 @@ import {
   type ApprovalPolicy,
   type Attachment,
   AttachmentService,
+  type AttachmentVersion,
   AUTOMATION_ACTOR_PREFIX,
   type Automation,
   type AutomationAction,
@@ -1362,14 +1364,79 @@ export const reorderFieldFiles = (
     Effect.andThen(Effect.flatMap(AttachmentService, (a) => a.reorder(recordId, fieldId, ids))),
   )
 
-export const archiveFile = (id: string): UC<Attachment> =>
-  Effect.flatMap(AttachmentService, (a) => a.archive(id))
+/** A record file's mutations are gated on writing its record — anyone who may
+ *  edit the record may archive, restore or delete its files and their versions
+ *  (all logged, and delete is the second step after archive). Widget-bucket and
+ *  staged files have no record; the RPC layer gates those uploader-or-admin. */
+const withRecordWrite = <A, E, R>(
+  id: string,
+  run: (a: AttachmentService["Service"]) => Effect.Effect<A, E, R>,
+) =>
+  Effect.gen(function* () {
+    const attachments = yield* AttachmentService
+    const meta = yield* attachments.get(id)
+    if (meta.recordId) yield* assertSubjectWritable(meta.recordId)
+    return yield* run(attachments)
+  })
 
-export const restoreFile = (id: string): UC<Attachment> =>
-  Effect.flatMap(AttachmentService, (a) => a.restore(id))
+/** Reads of a file's versions need read access to its record. */
+const withRecordRead = <A, E, R>(
+  id: string,
+  run: (a: AttachmentService["Service"]) => Effect.Effect<A, E, R>,
+) =>
+  Effect.gen(function* () {
+    const attachments = yield* AttachmentService
+    const meta = yield* attachments.get(id)
+    if (meta.recordId) yield* assertSubjectReadable(meta.recordId)
+    return yield* run(attachments)
+  })
 
-export const deleteFile = (id: string): UC<Attachment> =>
-  Effect.flatMap(AttachmentService, (a) => a.purge(id))
+export const archiveFile = (id: string): UC<Attachment> => withRecordWrite(id, (a) => a.archive(id))
+
+export const restoreFile = (id: string): UC<Attachment> => withRecordWrite(id, (a) => a.restore(id))
+
+export const deleteFile = (id: string): UC<Attachment> => withRecordWrite(id, (a) => a.purge(id))
+
+// ── file versions (record files only) ─────────────────────────────────────────
+
+export const addFileVersion = (
+  id: string,
+  input: AddVersionInput,
+): UC<{ attachment: Attachment; version: AttachmentVersion }> =>
+  withRecordWrite(id, (a) => a.addVersion(id, input))
+
+export const listFileVersions = (id: string): UC<ReadonlyArray<AttachmentVersion>> =>
+  withRecordRead(id, (a) => a.listVersions(id))
+
+export const restoreFileVersionAsLatest = (
+  id: string,
+  n: number,
+): UC<{ attachment: Attachment; version: AttachmentVersion }> =>
+  withRecordWrite(id, (a) => a.restoreVersionAsLatest(id, n))
+
+export const archiveFileVersion = (
+  id: string,
+  n: number,
+): UC<{ attachment: Attachment; version: AttachmentVersion }> =>
+  withRecordWrite(id, (a) => a.archiveVersion(id, n))
+
+export const restoreFileVersion = (
+  id: string,
+  n: number,
+): UC<{ attachment: Attachment; version: AttachmentVersion }> =>
+  withRecordWrite(id, (a) => a.restoreVersion(id, n))
+
+export const deleteFileVersion = (
+  id: string,
+  n: number,
+): UC<{ attachment: Attachment; version: AttachmentVersion }> =>
+  withRecordWrite(id, (a) => a.purgeVersion(id, n))
+
+export const downloadFileVersion = (
+  id: string,
+  n: number,
+): UC<{ attachment: Attachment; version: AttachmentVersion; body: ReadableStream<Uint8Array> }> =>
+  withRecordRead(id, (a) => a.downloadVersion(id, n))
 
 /** Purge every file in a widget bucket (widget/dashboard deletion). */
 export const purgeBucket = (bucketId: string): UC<ReadonlyArray<Attachment>> =>

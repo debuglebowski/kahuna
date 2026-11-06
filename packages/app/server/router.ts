@@ -1,4 +1,4 @@
-import { UPLOAD_FILENAME_HEADER } from "@kahunalabs/contract"
+import { UPLOAD_FILENAME_HEADER, UPLOAD_NOTE_HEADER } from "@kahunalabs/contract"
 import { and, eq, sql } from "drizzle-orm"
 import { member, organization, user } from "#db"
 import { MAX_UPLOAD_BYTES, type UploadOwner } from "#engine"
@@ -84,7 +84,13 @@ import {
   saveSsoProvider,
   updateAuthMethods,
 } from "./sso"
-import { downloadAttachment, purgeMemberData, uploadAttachment } from "./use-cases"
+import {
+  addFileVersion,
+  downloadAttachment,
+  downloadFileVersion,
+  purgeMemberData,
+  uploadAttachment,
+} from "./use-cases"
 import { versionInfo } from "./version"
 
 // Security headers are applied centrally in index.ts (`withApiSecurityHeaders`),
@@ -116,7 +122,33 @@ export const multipartRefusal = (browser: boolean): string =>
  * engine counts the real bytes as they stream and cuts the body off past the cap,
  * which covers a chunked body that declares nothing.
  */
-const uploadRoute = async (req: Request, owner: UploadOwner): Promise<Response> => {
+const uploadRoute = (req: Request, owner: UploadOwner): Promise<Response> =>
+  rawUpload(req, (filename, mimeType, body) => uploadAttachment(owner, filename, mimeType, body))
+
+/** A new version of an existing record file — same wire format as an upload,
+ *  plus an optional note in `x-version-note` (percent-encoded). */
+const versionUploadRoute = (req: Request, attachmentId: string): Promise<Response> => {
+  let note: string | undefined
+  try {
+    note = decodeURIComponent(req.headers.get(UPLOAD_NOTE_HEADER) ?? "").trim() || undefined
+  } catch {
+    return Promise.resolve(
+      Response.json({ error: `malformed ${UPLOAD_NOTE_HEADER}` }, { status: 400 }),
+    )
+  }
+  return rawUpload(req, (filename, mimeType, body) =>
+    addFileVersion(attachmentId, { filename, mimeType, note, data: body }),
+  )
+}
+
+const rawUpload = async (
+  req: Request,
+  run: (
+    filename: string,
+    mimeType: string | undefined,
+    body: ReadableStream<Uint8Array>,
+  ) => Parameters<typeof runScoped<unknown, unknown>>[1],
+): Promise<Response> => {
   const declared = req.headers.get("content-length")
   if (declared !== null && Number(declared) > MAX_UPLOAD_BYTES) return tooLarge(Number(declared))
   // The pre-streaming wire format. Only a stale client sends it — a browser tab on
@@ -135,7 +167,7 @@ const uploadRoute = async (req: Request, owner: UploadOwner): Promise<Response> 
   if (!req.body || declared === "0")
     return Response.json({ error: "file is empty" }, { status: 400 })
   const mimeType = req.headers.get("content-type") || undefined
-  return json(await runScoped(req, uploadAttachment(owner, filename, mimeType, req.body)))
+  return json(await runScoped(req, run(filename, mimeType, req.body)))
 }
 
 /**
@@ -326,6 +358,9 @@ export const handleApi = async (req: Request): Promise<Response | null> => {
   // until `createRecord({ files })` claims it; swept after it expires.
   if (seg[1] === "attachments" && seg[2] === "staged" && !seg[3] && m === "POST")
     return uploadRoute(req, { staged: true })
+  // A new version of a record file (listFileVersions/… are typed RPCs).
+  if (seg[1] === "attachments" && seg[2] && seg[3] === "versions" && !seg[4] && m === "POST")
+    return versionUploadRoute(req, seg[2])
   if (seg[1] === "buckets" && seg[2] && seg[3] === "attachments" && m === "POST")
     return uploadRoute(req, {
       bucketId: seg[2],
@@ -621,6 +656,34 @@ export const handleApi = async (req: Request): Promise<Response | null> => {
       body: ReadableStream<Uint8Array>
     }
     return attachmentResponse(attachment, body, url.searchParams.has("inline"))
+  }
+  // One version's bytes — same headers/CSP as the file's own download, served
+  // under the name that version was uploaded as.
+  if (
+    seg[1] === "attachments" &&
+    seg[2] &&
+    seg[3] === "versions" &&
+    seg[4] &&
+    seg[5] === "download" &&
+    m === "GET"
+  ) {
+    const n = Number(seg[4])
+    if (!Number.isInteger(n) || n < 1)
+      return Response.json(
+        { error: "NOT_FOUND" },
+        { status: 404, headers: attachmentSecurityHeaders() },
+      )
+    const result = await runScoped(req, downloadFileVersion(seg[2], n))
+    if (!result.ok)
+      return Response.json(
+        { error: result.code },
+        { status: result.status, headers: attachmentSecurityHeaders() },
+      )
+    const { version, body } = result.data as {
+      version: { filename: string; mimeType: string | null }
+      body: ReadableStream<Uint8Array>
+    }
+    return attachmentResponse(version, body, url.searchParams.has("inline"))
   }
 
   return null

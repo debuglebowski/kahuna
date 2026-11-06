@@ -468,8 +468,8 @@ describe("attachments", () => {
       // SqlError's own message is generic; the violated constraint is on the pg
       // error the reason wraps.
       const violated = (recordId: string | null, bucketId: string | null) =>
-        sql`INSERT INTO attachments (org_id, record_id, bucket_id, filename, content_ref)
-            VALUES ('x', ${recordId}, ${bucketId}, 'f.txt', 'k')`.pipe(
+        sql`INSERT INTO attachments (org_id, record_id, bucket_id, filename)
+            VALUES ('x', ${recordId}, ${bucketId}, 'f.txt')`.pipe(
           Effect.flip,
           Effect.map((e) => (e.reason.cause as { constraint?: string })?.constraint),
         )

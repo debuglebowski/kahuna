@@ -4,6 +4,8 @@ import {
   type AccessRule,
   type AnnotationField,
   type Attachment,
+  type AttachmentVersion,
+  type AttachmentVersionChange,
   type Automation,
   type AutomationDryRun,
   type AutomationRun,
@@ -474,16 +476,18 @@ async function assertCanMutateAnnotation(orgId: string, actor: string, id: strin
   })
 }
 
-/** Uploader/admin gate for mutating (or purging) a file — the attachment
- *  analogue of `assertCanMutateAnnotation` (a missing row passes through so the
- *  engine surfaces the canonical AttachmentNotFound). */
+/** Uploader/admin gate for mutating (or purging) a file that belongs to NO
+ *  record — a widget-bucket or staged file. A record file passes here: the
+ *  use-case gates it on writing its record (anyone who may edit the record).
+ *  A missing row passes through so the engine surfaces AttachmentNotFound. */
 async function assertCanMutateAttachment(orgId: string, actor: string, id: string): Promise<void> {
-  const r = await pool.query<{ created_by: string | null }>(
-    "SELECT created_by FROM attachments WHERE id = $1 AND org_id = $2 LIMIT 1",
+  const r = await pool.query<{ created_by: string | null; record_id: string | null }>(
+    "SELECT created_by, record_id FROM attachments WHERE id = $1 AND org_id = $2 LIMIT 1",
     [id, orgId],
   )
   const row = r.rows[0]
   if (!row) return
+  if (row.record_id) return
   if (row.created_by === actor) return
   const role = await roleOf(actor, orgId)
   if (await canConfigure(orgId, actor, role)) return
@@ -922,15 +926,15 @@ const HandlersLive = ServerRpcs.toLayer(
       ),
     getActivity: ({ subjectId, limit }) => mapErr(uc.getActivity(subjectId, limit)),
     // ── annotation layer: files ─────────────────────────────────────────────────────
-    // Reads are open to any member; archive/restore/purge gate on uploader/admin
-    // (upload itself is the plain-HTTP multipart route, open like createNote).
+    // Reads gate on reading the host record. Record files: archive/restore/purge
+    // gate on writing the record (use-case); widget/staged files on uploader or
+    // admin (`assertCanMutateAttachment`). Upload is the plain-HTTP raw-body route.
     listFiles: ({ recordId, recordVersionId, bucketId, conceptId, includeArchived, limit }) =>
       as<ReadonlyArray<Attachment>>(
         uc.listFiles({ recordId, recordVersionId, bucketId, conceptId, includeArchived, limit }),
       ),
     // Any member who may write the record (gated in the use-case): a move never
-    // deletes, is logged (AttachmentMoved) and reversible. Archive/delete stay
-    // uploader-or-admin.
+    // deletes, is logged (AttachmentMoved) and reversible.
     moveFile: ({ id, fieldId }) => as<Attachment>(uc.moveFile(id, fieldId)),
     reorderFieldFiles: ({ recordId, fieldId, ids }) =>
       as<ReadonlyArray<Attachment>>(uc.reorderFieldFiles(recordId, fieldId, ids)),
@@ -949,6 +953,14 @@ const HandlersLive = ServerRpcs.toLayer(
         (orgId, actor) => assertCanMutateAttachment(orgId, actor, id),
         uc.deleteFile(id),
       ),
+    // File versions: record files only, gated in the use-case (read the record to
+    // list; write it to change). New versions upload over plain HTTP.
+    listFileVersions: ({ id }) => as<ReadonlyArray<AttachmentVersion>>(uc.listFileVersions(id)),
+    restoreFileVersionAsLatest: ({ id, n }) =>
+      as<AttachmentVersionChange>(uc.restoreFileVersionAsLatest(id, n)),
+    archiveFileVersion: ({ id, n }) => as<AttachmentVersionChange>(uc.archiveFileVersion(id, n)),
+    restoreFileVersion: ({ id, n }) => as<AttachmentVersionChange>(uc.restoreFileVersion(id, n)),
+    deleteFileVersion: ({ id, n }) => as<AttachmentVersionChange>(uc.deleteFileVersion(id, n)),
     purgeBucket: ({ bucketId }) =>
       guarded<ReadonlyArray<Attachment>>(
         (orgId, actor) => assertCanPurgeBucket(orgId, actor, bucketId),

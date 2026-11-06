@@ -47,6 +47,19 @@ describe("eventSnippet", () => {
   })
   it("shows attachment filenames and relation field names", () => {
     expect(eventSnippet("AttachmentAdded", { filename: "report.pdf" }, r)).toBe("report.pdf")
+    expect(
+      eventSnippet("AttachmentVersionAdded", { filename: "Contract.pdf", n: 2, note: "Signed" }, r),
+    ).toBe("Contract.pdf · v2 — “Signed”")
+    expect(
+      eventSnippet(
+        "AttachmentVersionAdded",
+        { filename: "Contract.pdf", n: 4, restoredFrom: 1 },
+        r,
+      ),
+    ).toBe("Contract.pdf · v4 (restored from v1)")
+    expect(eventSnippet("AttachmentVersionPurged", { filename: "Contract.pdf", n: 2 }, r)).toBe(
+      "Contract.pdf · v2",
+    )
     expect(eventSnippet("RelationCreated", { fieldId: "f2" }, r)).toBe("Status")
     expect(eventSnippet("RelationCreated", { fieldId: "gone" }, r)).toBeNull()
   })

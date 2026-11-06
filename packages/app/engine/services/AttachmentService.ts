@@ -3,18 +3,33 @@ import { PgClient } from "@effect/sql-pg"
 import { MAX_UPLOAD_BYTES } from "@kahunalabs/contract"
 import { Context, Effect, Layer } from "effect"
 import { BlobStore, bytesStream } from "../blob/BlobStore"
-import type { Attachment, Id } from "../domain/types"
+import type { Attachment, AttachmentVersion, Id } from "../domain/types"
 import {
   AttachmentNotFound,
   AttachmentTooLarge,
+  AttachmentVersionNotFound,
+  AttachmentVersionRefused,
   FieldValidationError,
   RecordNotFound,
 } from "../errors"
+import {
+  attachmentCols,
+  enqueueBlobDeletions,
+  flushBlobDeletions,
+  latestVersion,
+  returningAttachments,
+  versionRefsWhere,
+} from "./attachmentSql"
 import { EventStore } from "./EventStore"
 import * as fp from "./fileProperties"
 import { type FilePropertyDef, ownerPayload, resolveFileProperty } from "./fileProperties"
 import { OrgContext } from "./OrgContext"
-import { type AttachmentRow, toAttachment } from "./rows"
+import {
+  type AttachmentRow,
+  type AttachmentVersionRow,
+  toAttachment,
+  toAttachmentVersion,
+} from "./rows"
 
 /** Upload ceiling — defined once in the contract (the SPA checks it too). */
 export { MAX_UPLOAD_BYTES }
@@ -69,6 +84,14 @@ export type UploadOwner =
 /** A file property's files, keyed `recordId → fieldId → files` (position order). */
 export type FieldFilesIndex = ReadonlyMap<Id, ReadonlyMap<Id, ReadonlyArray<Attachment>>>
 
+/** A new version of an existing record file. */
+export interface AddVersionInput {
+  readonly filename: string
+  readonly mimeType?: string
+  readonly note?: string
+  readonly data: Uint8Array | ReadableStream<Uint8Array>
+}
+
 export interface UploadInput {
   readonly owner: UploadOwner
   readonly filename: string
@@ -111,6 +134,8 @@ export class AttachmentService extends Context.Service<AttachmentService>()(
         resolveFileProperty(sql, recordId, fieldId)
       const nextPosition = (recordId: Id, fieldId: Id) => fp.nextPosition(sql, recordId, fieldId)
       const displace = (keep: Attachment) => fp.displace(sql, events, keep)
+      const cols = attachmentCols(sql)
+      const latest = latestVersion(sql)
 
       /** Who owns the upload, validated: a record must exist and be live (whole-
        *  record archive blocks new uploads, block-not-cascade); `?field=` must be a
@@ -132,6 +157,40 @@ export class AttachmentService extends Context.Service<AttachmentService>()(
           return { recordId, field }
         })
 
+      /** Stream bytes to a FRESH blob key, enforcing the upload cap mid-stream.
+       *  Holds no DB connection. A failed write leaves nothing behind. */
+      const storeBytes = (data: Uint8Array | ReadableStream<Uint8Array>, mimeType?: string) =>
+        Effect.gen(function* () {
+          const { orgId } = yield* OrgContext
+          if (data instanceof Uint8Array && data.length > MAX_UPLOAD_BYTES)
+            return yield* Effect.fail(
+              new AttachmentTooLarge({ sizeBytes: data.length, maxBytes: MAX_UPLOAD_BYTES }),
+            )
+          const key = `${orgId}/${randomUUID()}`
+          const counted = countingStream(
+            data instanceof Uint8Array ? bytesStream(data) : data,
+            MAX_UPLOAD_BYTES,
+          )
+          yield* blob.put(key, counted.stream, mimeType).pipe(
+            Effect.catch((e) =>
+              // The driver already discards a failed write; `del` is belt and
+              // braces for one that half-committed.
+              Effect.andThen(
+                Effect.ignore(blob.del(key)),
+                Effect.fail<AttachmentTooLarge | typeof e>(
+                  counted.bytes() > MAX_UPLOAD_BYTES
+                    ? new AttachmentTooLarge({
+                        sizeBytes: counted.bytes(),
+                        maxBytes: MAX_UPLOAD_BYTES,
+                      })
+                    : e,
+                ),
+              ),
+            ),
+          )
+          return { key, sizeBytes: counted.bytes() }
+        })
+
       /**
        * Three steps, deliberately NOT one transaction: (1) validate the owner, so
        * a doomed upload is refused before a byte moves; (2) stream the bytes to
@@ -149,30 +208,7 @@ export class AttachmentService extends Context.Service<AttachmentService>()(
           if (input.data instanceof Uint8Array && input.data.length > MAX_UPLOAD_BYTES)
             return yield* tooLarge(input.data.length)
           yield* resolveOwner(input.owner)
-
-          const key = `${orgId}/${randomUUID()}`
-          const counted = countingStream(
-            input.data instanceof Uint8Array ? bytesStream(input.data) : input.data,
-            MAX_UPLOAD_BYTES,
-          )
-          yield* blob.put(key, counted.stream, input.mimeType).pipe(
-            Effect.catch((e) =>
-              // The driver already discards a failed write; `del` is belt and
-              // braces for one that half-committed.
-              Effect.andThen(
-                Effect.ignore(blob.del(key)),
-                Effect.fail<AttachmentTooLarge | typeof e>(
-                  counted.bytes() > MAX_UPLOAD_BYTES
-                    ? new AttachmentTooLarge({
-                        sizeBytes: counted.bytes(),
-                        maxBytes: MAX_UPLOAD_BYTES,
-                      })
-                    : e,
-                ),
-              ),
-            ),
-          )
-          const sizeBytes = counted.bytes()
+          const { key, sizeBytes } = yield* storeBytes(input.data, input.mimeType)
 
           return yield* sql
             .withTransaction(
@@ -185,11 +221,14 @@ export class AttachmentService extends Context.Service<AttachmentService>()(
                 const stagedUntil = staged
                   ? sql`now() + make_interval(hours => ${fp.STAGED_TTL_HOURS})`
                   : sql`NULL`
-                const rows = yield* sql<AttachmentRow>`
-                INSERT INTO attachments (org_id, record_id, bucket_id, bucket_shared, field_id, position, staged_until, filename, content_ref, mime_type, size_bytes, created_by)
-                VALUES (${orgId}, ${recordId}, ${bucketId}, ${shared}, ${field?.id ?? null}, ${position}, ${stagedUntil}, ${input.filename}, ${key}, ${input.mimeType ?? null}, ${sizeBytes}, ${actor})
-                RETURNING *`
-                const attachment = toAttachment(rows[0]!)
+                const inserted = yield* sql<{ readonly id: string }>`
+                INSERT INTO attachments (org_id, record_id, bucket_id, bucket_shared, field_id, position, staged_until, filename, created_by)
+                VALUES (${orgId}, ${recordId}, ${bucketId}, ${shared}, ${field?.id ?? null}, ${position}, ${stagedUntil}, ${input.filename}, ${actor})
+                RETURNING id`
+                yield* sql`
+                INSERT INTO attachment_versions (org_id, attachment_id, n, content_ref, filename, mime_type, size_bytes, created_by)
+                VALUES (${orgId}, ${inserted[0]!.id}, 1, ${key}, ${input.filename}, ${input.mimeType ?? null}, ${sizeBytes}, ${actor})`
+                const attachment = toAttachment(yield* load(inserted[0]!.id))
                 // A staged upload has no subject yet; its AttachmentAdded is emitted
                 // when a create claims it (fileProperties.claimStaged).
                 if (staged) return attachment
@@ -229,26 +268,26 @@ export class AttachmentService extends Context.Service<AttachmentService>()(
           const limit = Math.min(filter.limit ?? 500, 2000)
           const rows = recordId
             ? yield* sql<AttachmentRow>`
-              SELECT a.* FROM attachments a
+              SELECT ${cols} FROM attachments a ${latest}
               WHERE a.org_id = ${orgId} AND a.record_id = ${recordId}${liveOnly}
               ORDER BY a.id DESC LIMIT ${limit}`
             : filter.bucketId
               ? // A widget's own bucket — the only scope that lists private files.
                 yield* sql<AttachmentRow>`
-                SELECT a.* FROM attachments a
+                SELECT ${cols} FROM attachments a ${latest}
                 WHERE a.org_id = ${orgId} AND a.bucket_id = ${filter.bucketId}${liveOnly}
                 ORDER BY a.id DESC LIMIT ${limit}`
               : filter.conceptId
                 ? // The records JOIN excludes bucket files for free (record_id IS NULL).
                   yield* sql<AttachmentRow>`
-                  SELECT a.* FROM attachments a
+                  SELECT ${cols} FROM attachments a ${latest}
                   JOIN records it ON it.id = a.record_id
                   WHERE a.org_id = ${orgId} AND it.concept_id = ${filter.conceptId}${liveOnly}
                   ORDER BY a.id DESC LIMIT ${limit}`
                 : // Org-wide: every record file, plus only the SHARED bucket files.
                   // Private buckets are visible solely through their own widget.
                   yield* sql<AttachmentRow>`
-                  SELECT a.* FROM attachments a
+                  SELECT ${cols} FROM attachments a ${latest}
                   WHERE a.org_id = ${orgId}
                     AND (a.bucket_id IS NULL OR a.bucket_shared)
                     AND a.staged_until IS NULL${liveOnly}
@@ -267,7 +306,8 @@ export class AttachmentService extends Context.Service<AttachmentService>()(
         Effect.gen(function* () {
           const { orgId } = yield* OrgContext
           const rows = yield* sql<AttachmentRow>`
-          SELECT * FROM attachments WHERE id = ${attachmentId} AND org_id = ${orgId} LIMIT 1`
+          SELECT ${cols} FROM attachments a ${latest}
+          WHERE a.id = ${attachmentId} AND a.org_id = ${orgId} LIMIT 1`
           const row = rows[0]
           if (!row) return yield* Effect.fail(new AttachmentNotFound({ attachmentId }))
           return row
@@ -318,9 +358,11 @@ export class AttachmentService extends Context.Service<AttachmentService>()(
             const before = toAttachment(yield* load(attachmentId))
             if (archived) yield* fp.assertNotLastRequired(sql, before)
             const archivedAt = archived ? sql`now()` : sql`NULL`
-            const rows = yield* sql<AttachmentRow>`
-            UPDATE attachments SET archived_at = ${archivedAt}
-            WHERE org_id = ${orgId} AND id = ${attachmentId} RETURNING *`
+            const rows = yield* sql<AttachmentRow>`${returningAttachments(
+              sql,
+              sql`UPDATE attachments SET archived_at = ${archivedAt}
+                WHERE org_id = ${orgId} AND id = ${attachmentId} RETURNING *`,
+            )}`
             const attachment = toAttachment(rows[0]!)
             yield* events.append({
               subjectKind: "attachment",
@@ -351,9 +393,9 @@ export class AttachmentService extends Context.Service<AttachmentService>()(
       const archive = (attachmentId: Id) => flipArchive(attachmentId, true, "AttachmentArchived")
       const restore = (attachmentId: Id) => flipArchive(attachmentId, false, "AttachmentRestored")
 
-      /** Hard delete: row + blob gone, the event tombstone stays as history.
-       *  The blob is removed after commit (best-effort — an orphan blob is
-       *  harmless; a dangling row would not be). */
+      /** Hard delete: the row and EVERY version's bytes go; the event tombstone
+       *  stays as history. Blob keys are queued in the transaction and deleted
+       *  after commit (attachmentSql.ts — retried until the store confirms). */
       const purge = (attachmentId: Id) =>
         sql
           .withTransaction(
@@ -361,6 +403,8 @@ export class AttachmentService extends Context.Service<AttachmentService>()(
               const { orgId } = yield* OrgContext
               const row = yield* load(attachmentId)
               yield* fp.assertNotLastRequired(sql, toAttachment(row))
+              const refs = yield* versionRefsWhere(sql, sql`a.id = ${attachmentId}`)
+              yield* enqueueBlobDeletions(sql, orgId, refs)
               yield* sql`DELETE FROM attachments WHERE org_id = ${orgId} AND id = ${attachmentId}`
               const attachment = toAttachment(row)
               yield* events.append({
@@ -374,10 +418,13 @@ export class AttachmentService extends Context.Service<AttachmentService>()(
                   ...ownerPayload(attachment),
                 },
               })
-              return attachment
+              return { attachment, refs }
             }),
           )
-          .pipe(Effect.tap((attachment) => blob.del(attachment.contentRef).pipe(Effect.ignore)))
+          .pipe(
+            Effect.tap(({ refs }) => flushBlobDeletions(sql, blob, refs)),
+            Effect.map(({ attachment }) => attachment),
+          )
 
       /**
        * Purge a whole widget bucket — every row (archived included), one txn, one
@@ -391,8 +438,14 @@ export class AttachmentService extends Context.Service<AttachmentService>()(
             Effect.gen(function* () {
               const { orgId } = yield* OrgContext
               const rows = yield* sql<AttachmentRow>`
-              DELETE FROM attachments
-              WHERE org_id = ${orgId} AND bucket_id = ${bucketId} RETURNING *`
+              SELECT ${cols} FROM attachments a ${latest}
+              WHERE a.org_id = ${orgId} AND a.bucket_id = ${bucketId} FOR UPDATE OF a`
+              const refs = yield* versionRefsWhere(
+                sql,
+                sql`a.org_id = ${orgId} AND a.bucket_id = ${bucketId}`,
+              )
+              yield* enqueueBlobDeletions(sql, orgId, refs)
+              yield* sql`DELETE FROM attachments WHERE org_id = ${orgId} AND bucket_id = ${bucketId}`
               const purged = rows.map(toAttachment)
               for (const attachment of purged) {
                 yield* events.append({
@@ -407,15 +460,12 @@ export class AttachmentService extends Context.Service<AttachmentService>()(
                   },
                 })
               }
-              return purged
+              return { purged, refs }
             }),
           )
           .pipe(
-            Effect.tap((purged) =>
-              Effect.forEach(purged, (a) => blob.del(a.contentRef).pipe(Effect.ignore), {
-                discard: true,
-              }),
-            ),
+            Effect.tap(({ refs }) => flushBlobDeletions(sql, blob, refs)),
+            Effect.map(({ purged }) => purged),
           )
 
       /**
@@ -430,10 +480,12 @@ export class AttachmentService extends Context.Service<AttachmentService>()(
         sql.withTransaction(
           Effect.gen(function* () {
             const { orgId } = yield* OrgContext
-            const rows = yield* sql<AttachmentRow>`
-            UPDATE attachments SET bucket_shared = ${shared}
-            WHERE org_id = ${orgId} AND bucket_id = ${bucketId} AND bucket_shared <> ${shared}
-            RETURNING *`
+            const rows = yield* sql<AttachmentRow>`${returningAttachments(
+              sql,
+              sql`UPDATE attachments SET bucket_shared = ${shared}
+                WHERE org_id = ${orgId} AND bucket_id = ${bucketId} AND bucket_shared <> ${shared}
+                RETURNING *`,
+            )}`
             return rows.map(toAttachment)
           }),
         )
@@ -461,9 +513,11 @@ export class AttachmentService extends Context.Service<AttachmentService>()(
             yield* fp.assertNotLastRequired(sql, current)
             const field = fieldId ? yield* fileProperty(current.recordId, fieldId) : null
             const position = field ? yield* nextPosition(current.recordId, field.id) : 0
-            const rows = yield* sql<AttachmentRow>`
-              UPDATE attachments SET field_id = ${field?.id ?? null}, position = ${position}
-              WHERE org_id = ${orgId} AND id = ${attachmentId} RETURNING *`
+            const rows = yield* sql<AttachmentRow>`${returningAttachments(
+              sql,
+              sql`UPDATE attachments SET field_id = ${field?.id ?? null}, position = ${position}
+                WHERE org_id = ${orgId} AND id = ${attachmentId} RETURNING *`,
+            )}`
             const moved = toAttachment(rows[0]!)
             yield* events.append({
               subjectKind: "attachment",
@@ -494,8 +548,8 @@ export class AttachmentService extends Context.Service<AttachmentService>()(
         sql.withTransaction(
           Effect.gen(function* () {
             const { orgId } = yield* OrgContext
-            const rows = yield* sql<AttachmentRow>`
-              SELECT * FROM attachments
+            const rows = yield* sql<{ readonly id: string }>`
+              SELECT id FROM attachments
               WHERE org_id = ${orgId} AND record_id = ${recordId} AND field_id = ${fieldId}
               ORDER BY position ASC, id ASC`
             const byId = new Map(rows.map((r) => [r.id, r] as const))
@@ -515,9 +569,9 @@ export class AttachmentService extends Context.Service<AttachmentService>()(
               { discard: true },
             )
             const out = yield* sql<AttachmentRow>`
-              SELECT * FROM attachments
-              WHERE org_id = ${orgId} AND record_id = ${recordId} AND field_id = ${fieldId}
-              ORDER BY position ASC, id ASC`
+              SELECT ${cols} FROM attachments a ${latest}
+              WHERE a.org_id = ${orgId} AND a.record_id = ${recordId} AND a.field_id = ${fieldId}
+              ORDER BY a.position ASC, a.id ASC`
             return out.map(toAttachment)
           }),
         )
@@ -536,7 +590,7 @@ export class AttachmentService extends Context.Service<AttachmentService>()(
           const rows =
             "conceptId" in scope
               ? yield* sql<AttachmentRow>`
-                SELECT a.* FROM attachments a
+                SELECT ${cols} FROM attachments a ${latest}
                 JOIN records r ON r.id = a.record_id AND r.org_id = a.org_id
                 WHERE a.org_id = ${orgId} AND r.concept_id = ${scope.conceptId}
                   AND a.field_id IS NOT NULL AND a.archived_at IS NULL
@@ -544,7 +598,7 @@ export class AttachmentService extends Context.Service<AttachmentService>()(
               : scope.recordIds.length === 0
                 ? []
                 : yield* sql<AttachmentRow>`
-                SELECT a.* FROM attachments a
+                SELECT ${cols} FROM attachments a ${latest}
                 WHERE a.org_id = ${orgId} AND ${sql.in("a.record_id", scope.recordIds)}
                   AND a.field_id IS NOT NULL AND a.archived_at IS NULL
                 ORDER BY a.position ASC, a.id ASC`
@@ -563,8 +617,273 @@ export class AttachmentService extends Context.Service<AttachmentService>()(
           return index as FieldFilesIndex
         })
 
+      // ── versions (record files only) ─────────────────────────────────────────
+
+      const versionPayload = (a: Attachment) => ({
+        attachmentId: a.id,
+        filename: a.filename,
+        ...(a.recordId ? { subjectId: a.recordId } : {}),
+        ...(a.fieldId ? { fieldId: a.fieldId } : {}),
+      })
+
+      /** Lock the file row for a version change and check it takes one: a live
+       *  record file on a live record. Widget (bucket) files and staged uploads
+       *  have no versions; an archived file must be restored first. */
+      const lockVersionable = (attachmentId: Id) =>
+        Effect.gen(function* () {
+          const { orgId } = yield* OrgContext
+          const locked = yield* sql<{ readonly id: string }>`
+            SELECT id FROM attachments WHERE org_id = ${orgId} AND id = ${attachmentId} FOR UPDATE`
+          if (!locked[0]) return yield* Effect.fail(new AttachmentNotFound({ attachmentId }))
+          const attachment = toAttachment(yield* load(attachmentId))
+          const refuse = (message: string) =>
+            Effect.fail(new AttachmentVersionRefused({ attachmentId, message }))
+          if (!attachment.recordId || attachment.stagedUntil)
+            return yield* refuse("only a record's files have versions")
+          if (attachment.archivedAt) return yield* refuse("restore the file first")
+          const live = yield* sql<{ readonly id: string }>`
+            SELECT id FROM records
+            WHERE id = ${attachment.recordId} AND org_id = ${orgId} AND archived_at IS NULL LIMIT 1`
+          if (!live[0])
+            return yield* Effect.fail(new RecordNotFound({ recordId: attachment.recordId }))
+          return attachment
+        })
+
+      const loadVersion = (attachmentId: Id, n: number) =>
+        Effect.gen(function* () {
+          const { orgId } = yield* OrgContext
+          const rows = yield* sql<AttachmentVersionRow>`
+            SELECT * FROM attachment_versions
+            WHERE org_id = ${orgId} AND attachment_id = ${attachmentId} AND n = ${n} LIMIT 1`
+          if (!rows[0])
+            return yield* Effect.fail(new AttachmentVersionNotFound({ attachmentId, n }))
+          return toAttachmentVersion(rows[0])
+        })
+
+      /** Append the next version (max + 1) under the file's row lock. */
+      const appendVersion = (
+        attachment: Attachment,
+        v: {
+          readonly key: string
+          readonly filename: string
+          readonly mimeType: string | null
+          readonly sizeBytes: number | null
+          readonly note: string | null
+          readonly restoredFrom: number | null
+        },
+      ) =>
+        Effect.gen(function* () {
+          const { orgId, actor } = yield* OrgContext
+          const rows = yield* sql<AttachmentVersionRow>`
+            INSERT INTO attachment_versions (org_id, attachment_id, n, content_ref, filename, mime_type, size_bytes, note, restored_from, created_by)
+            SELECT ${orgId}, ${attachment.id}, COALESCE(MAX(n), 0) + 1, ${v.key}, ${v.filename}, ${v.mimeType}, ${v.sizeBytes}, ${v.note}, ${v.restoredFrom}, ${actor}
+            FROM attachment_versions WHERE attachment_id = ${attachment.id}
+            RETURNING *`
+          const version = toAttachmentVersion(rows[0]!)
+          yield* events.append({
+            subjectKind: "attachment",
+            subjectId: attachment.id,
+            eventType: "AttachmentVersionAdded",
+            payload: {
+              _tag: "AttachmentVersionAdded",
+              ...versionPayload(attachment),
+              n: version.n,
+              versionFilename: version.filename,
+              ...(version.note ? { note: version.note } : {}),
+              ...(version.restoredFrom != null ? { restoredFrom: version.restoredFrom } : {}),
+            },
+          })
+          return { attachment: toAttachment(yield* load(attachment.id)), version }
+        })
+
+      /**
+       * Upload a new version of a record file. Same three steps as `upload`:
+       * refuse a doomed request before a byte moves, stream to a fresh key with no
+       * connection held, then the row + event in one short transaction under the
+       * file's row lock (so two concurrent uploads get distinct numbers). The file
+       * keeps its name; the version remembers the name it was uploaded under.
+       */
+      const addVersion = (attachmentId: Id, input: AddVersionInput) =>
+        Effect.gen(function* () {
+          yield* sql.withTransaction(lockVersionable(attachmentId))
+          const { key, sizeBytes } = yield* storeBytes(input.data, input.mimeType)
+          const note = input.note?.trim() || null
+          return yield* sql
+            .withTransaction(
+              Effect.gen(function* () {
+                const attachment = yield* lockVersionable(attachmentId)
+                return yield* appendVersion(attachment, {
+                  key,
+                  filename: input.filename,
+                  mimeType: input.mimeType ?? null,
+                  sizeBytes,
+                  note,
+                  restoredFrom: null,
+                })
+              }),
+            )
+            .pipe(Effect.onError(() => Effect.ignore(blob.del(key))))
+        })
+
+      /**
+       * Make an older version the latest again — as a NEW version, so history is
+       * never rewritten. The bytes are COPIED to a fresh key: every version owns
+       * its blob, so deleting one never has to ask who else points at it.
+       */
+      const restoreVersionAsLatest = (attachmentId: Id, n: number) =>
+        Effect.gen(function* () {
+          const source = yield* sql.withTransaction(
+            Effect.gen(function* () {
+              const attachment = yield* lockVersionable(attachmentId)
+              const v = yield* loadVersion(attachmentId, n)
+              if (v.purgedAt || v.archivedAt)
+                return yield* Effect.fail(
+                  new AttachmentVersionRefused({
+                    attachmentId,
+                    message: `version ${n} is ${v.purgedAt ? "deleted" : "archived — restore it first"}`,
+                  }),
+                )
+              if (v.n === attachment.version)
+                return yield* Effect.fail(
+                  new AttachmentVersionRefused({
+                    attachmentId,
+                    message: `version ${n} is already the latest`,
+                  }),
+                )
+              return v
+            }),
+          )
+          const body = yield* blob.get(source.contentRef)
+          const { key, sizeBytes } = yield* storeBytes(body, source.mimeType ?? undefined)
+          return yield* sql
+            .withTransaction(
+              Effect.gen(function* () {
+                const attachment = yield* lockVersionable(attachmentId)
+                return yield* appendVersion(attachment, {
+                  key,
+                  filename: source.filename,
+                  mimeType: source.mimeType,
+                  sizeBytes,
+                  note: null,
+                  restoredFrom: source.n,
+                })
+              }),
+            )
+            .pipe(Effect.onError(() => Effect.ignore(blob.del(key))))
+        })
+
+      /** Every version of a file, newest first — archived and deleted
+       *  (tombstone) ones included; the client decides what to show. */
+      const listVersions = (attachmentId: Id) =>
+        Effect.gen(function* () {
+          const { orgId, actor } = yield* OrgContext
+          const row = yield* load(attachmentId)
+          if (hiddenFrom(row, actor))
+            return yield* Effect.fail(new AttachmentNotFound({ attachmentId }))
+          const rows = yield* sql<AttachmentVersionRow>`
+            SELECT * FROM attachment_versions
+            WHERE org_id = ${orgId} AND attachment_id = ${attachmentId}
+            ORDER BY n DESC`
+          return rows.map(toAttachmentVersion)
+        })
+
+      /** One version's bytes. Archived versions stay downloadable (like archived
+       *  files); a deleted one is gone. */
+      const downloadVersion = (attachmentId: Id, n: number) =>
+        Effect.gen(function* () {
+          const { actor } = yield* OrgContext
+          const row = yield* load(attachmentId)
+          if (hiddenFrom(row, actor))
+            return yield* Effect.fail(new AttachmentNotFound({ attachmentId }))
+          const version = yield* loadVersion(attachmentId, n)
+          if (version.purgedAt)
+            return yield* Effect.fail(new AttachmentVersionNotFound({ attachmentId, n }))
+          const body = yield* blob.get(version.contentRef)
+          return { attachment: toAttachment(row), version, body } as {
+            attachment: Attachment
+            version: AttachmentVersion
+            body: ReadableStream<Uint8Array>
+          }
+        })
+
+      type VersionChange = "archive" | "restore" | "purge"
+      const VERSION_EVENT = {
+        archive: "AttachmentVersionArchived",
+        restore: "AttachmentVersionRestored",
+        purge: "AttachmentVersionPurged",
+      } as const
+
+      /**
+       * Per-version lifecycle, the same two steps as a file: archive (hidden,
+       * bytes kept) → restore, or → delete (bytes gone; the row stays as a
+       * tombstone so numbers never shift). The latest version is never archived or
+       * deleted on its own — restore an older one as latest first.
+       */
+      const changeVersion = (attachmentId: Id, n: number, change: VersionChange) =>
+        sql
+          .withTransaction(
+            Effect.gen(function* () {
+              const { orgId, actor } = yield* OrgContext
+              const attachment = yield* lockVersionable(attachmentId)
+              const v = yield* loadVersion(attachmentId, n)
+              const refuse = (message: string) =>
+                Effect.fail(new AttachmentVersionRefused({ attachmentId, message }))
+              if (v.purgedAt) return yield* refuse(`version ${n} is deleted`)
+              if (change === "archive") {
+                if (v.n === attachment.version)
+                  return yield* refuse("the latest version can't be archived")
+                if (v.archivedAt) return yield* refuse(`version ${n} is already archived`)
+                yield* sql`
+                  UPDATE attachment_versions SET archived_at = now(), archived_by = ${actor}
+                  WHERE org_id = ${orgId} AND id = ${v.id}`
+              } else if (change === "restore") {
+                if (!v.archivedAt) return yield* refuse(`version ${n} is not archived`)
+                yield* sql`
+                  UPDATE attachment_versions SET archived_at = NULL, archived_by = NULL
+                  WHERE org_id = ${orgId} AND id = ${v.id}`
+              } else {
+                if (!v.archivedAt) return yield* refuse("archive the version before deleting it")
+                yield* enqueueBlobDeletions(sql, orgId, [v.contentRef])
+                yield* sql`
+                  UPDATE attachment_versions SET purged_at = now(), purged_by = ${actor}
+                  WHERE org_id = ${orgId} AND id = ${v.id}`
+              }
+              const eventType = VERSION_EVENT[change]
+              yield* events.append({
+                subjectKind: "attachment",
+                subjectId: attachment.id,
+                eventType,
+                payload: { _tag: eventType, ...versionPayload(attachment), n },
+              })
+              return {
+                attachment: toAttachment(yield* load(attachmentId)),
+                version: yield* loadVersion(attachmentId, n),
+              }
+            }),
+          )
+          .pipe(
+            Effect.tap(({ version }) =>
+              change === "purge"
+                ? flushBlobDeletions(sql, blob, [version.contentRef])
+                : Effect.void,
+            ),
+          )
+
+      const archiveVersion = (attachmentId: Id, n: number) =>
+        changeVersion(attachmentId, n, "archive")
+      const restoreVersion = (attachmentId: Id, n: number) =>
+        changeVersion(attachmentId, n, "restore")
+      const purgeVersion = (attachmentId: Id, n: number) => changeVersion(attachmentId, n, "purge")
+
       return {
         upload,
+        addVersion,
+        restoreVersionAsLatest,
+        listVersions,
+        downloadVersion,
+        archiveVersion,
+        restoreVersion,
+        purgeVersion,
         move,
         reorder,
         fieldFiles,
@@ -586,8 +905,7 @@ export class AttachmentService extends Context.Service<AttachmentService>()(
 /**
  * Remove STAGED uploads no create claimed before `staged_until` — rows and
  * blobs, across every org (a maintenance sweep, so no OrgContext). Rows go in
- * one statement; blobs after, best-effort, like `purge` (an orphan blob is
- * harmless, a dangling row would not be). No event: a staged file never had a
+ * one transaction with their keys queued; blobs after commit, like `purge`. No event: a staged file never had a
  * subject, so there is no feed it ever appeared in. Returns the count removed.
  *
  * Compares against the DATABASE clock by default — the same clock that set
@@ -600,12 +918,16 @@ export const sweepExpiredStaged = (now?: Date) =>
   Effect.gen(function* () {
     const sql = yield* PgClient.PgClient
     const blob = yield* BlobStore
-    const rows = yield* sql<{ readonly content_ref: string }>`
-      DELETE FROM attachments
-      WHERE staged_until IS NOT NULL AND staged_until < ${now ?? sql`now()`}
-      RETURNING content_ref`
-    yield* Effect.forEach(rows, (r) => blob.del(r.content_ref).pipe(Effect.ignore), {
-      discard: true,
-    })
-    return rows.length
+    const expired = sql`a.staged_until IS NOT NULL AND a.staged_until < ${now ?? sql`now()`}`
+    const { count, refs } = yield* sql.withTransaction(
+      Effect.gen(function* () {
+        const refs = yield* versionRefsWhere(sql, expired)
+        yield* enqueueBlobDeletions(sql, null, refs)
+        const rows = yield* sql<{ readonly id: string }>`
+          DELETE FROM attachments a WHERE ${expired} RETURNING a.id`
+        return { count: rows.length, refs }
+      }),
+    )
+    yield* flushBlobDeletions(sql, blob, refs)
+    return count
   })

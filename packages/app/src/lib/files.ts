@@ -22,14 +22,16 @@ export const filePreviewKind = (
 }
 
 /**
- * May this viewer archive/restore/delete this file? Uploader-or-admin, mirroring
- * the server's own gate (`assertCanMutateAttachment`) so the UI offers exactly
- * what the API will allow — a button that 403s is worse than no button.
+ * May this viewer archive/restore/delete this file (and, for a record file, its
+ * versions)? Mirrors the server: a RECORD file is anyone's who may edit the
+ * record — offered here like the upload strip, and refused by the server for a
+ * reader; a widget's own file is uploader-or-admin (`assertCanMutateAttachment`).
  */
 export const canMutateFile = (
-  file: Pick<Attachment, "createdBy">,
+  file: Pick<Attachment, "createdBy"> & { readonly recordId?: string | null },
   viewer: { userId: string | undefined; admin: boolean },
-): boolean => viewer.admin || (!!viewer.userId && file.createdBy === viewer.userId)
+): boolean =>
+  !!file.recordId || viewer.admin || (!!viewer.userId && file.createdBy === viewer.userId)
 
 const DOC_MIME =
   /^(text\/|application\/(msword|vnd\.openxmlformats|vnd\.ms-|vnd\.oasis\.opendocument|rtf|json|csv))/

@@ -129,6 +129,19 @@ export class AttachmentTooLarge extends Schema.TaggedError<AttachmentTooLarge>()
   { sizeBytes: Schema.Number, maxBytes: Schema.Number },
 ) {}
 
+export class AttachmentVersionNotFound extends Schema.TaggedError<AttachmentVersionNotFound>()(
+  "AttachmentVersionNotFound",
+  { attachmentId: Schema.String, n: Schema.Number },
+) {}
+
+/** A version operation the file or version's state forbids — the latest can't be
+ *  archived or deleted on its own, only an archived version can be deleted,
+ *  widget files and archived files take no new versions. `message` is shown. */
+export class AttachmentVersionRefused extends Schema.TaggedError<AttachmentVersionRefused>()(
+  "AttachmentVersionRefused",
+  { attachmentId: Schema.String, message: Schema.String },
+) {}
+
 export class EventCorruption extends Schema.TaggedError<EventCorruption>()("EventCorruption", {
   reason: Schema.String,
   eventId: Schema.Number,
@@ -360,6 +373,8 @@ export type EngineError =
   | OrgScopeViolation
   | AttachmentNotFound
   | AttachmentTooLarge
+  | AttachmentVersionNotFound
+  | AttachmentVersionRefused
   | EventCorruption
   | RecordNotFound
   | VersionFrozen

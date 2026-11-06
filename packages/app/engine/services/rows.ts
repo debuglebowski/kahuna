@@ -3,6 +3,7 @@ import type {
   AnnotationField,
   AnnotationType,
   Attachment,
+  AttachmentVersion,
   Automation,
   AutomationAction,
   AutomationPausedReason,
@@ -345,12 +346,17 @@ export interface AttachmentRow {
   readonly position: number | string
   readonly staged_until: Date | null
   readonly filename: string
-  readonly content_ref: string
-  readonly mime_type: string | null
-  readonly size_bytes: number | string | null
   readonly created_by: string | null
   readonly created_at: Date
   readonly archived_at: Date | null
+  // From the latest version (see attachmentSql.ts — every read joins it).
+  readonly version: number | string
+  readonly version_count: number | string
+  readonly version_created_at: Date
+  readonly version_created_by: string | null
+  readonly content_ref: string
+  readonly mime_type: string | null
+  readonly size_bytes: number | string | null
 }
 
 export const toAttachment = (r: AttachmentRow): Attachment => ({
@@ -369,6 +375,46 @@ export const toAttachment = (r: AttachmentRow): Attachment => ({
   createdBy: r.created_by,
   createdAt: r.created_at,
   archivedAt: r.archived_at,
+  version: Number(r.version),
+  versionCount: Number(r.version_count),
+  versionCreatedAt: r.version_created_at,
+  versionCreatedBy: r.version_created_by,
+})
+
+export interface AttachmentVersionRow {
+  readonly id: string
+  readonly attachment_id: string
+  readonly n: number | string
+  readonly content_ref: string
+  readonly filename: string
+  readonly mime_type: string | null
+  readonly size_bytes: number | string | null
+  readonly note: string | null
+  readonly restored_from: number | string | null
+  readonly created_by: string | null
+  readonly created_at: Date
+  readonly archived_at: Date | null
+  readonly archived_by: string | null
+  readonly purged_at: Date | null
+  readonly purged_by: string | null
+}
+
+export const toAttachmentVersion = (r: AttachmentVersionRow): AttachmentVersion => ({
+  id: r.id,
+  attachmentId: r.attachment_id,
+  n: Number(r.n),
+  contentRef: r.content_ref,
+  filename: r.filename,
+  mimeType: r.mime_type,
+  sizeBytes: r.size_bytes == null ? null : Number(r.size_bytes),
+  note: r.note,
+  restoredFrom: r.restored_from == null ? null : Number(r.restored_from),
+  createdBy: r.created_by,
+  createdAt: r.created_at,
+  archivedAt: r.archived_at,
+  archivedBy: r.archived_by,
+  purgedAt: r.purged_at,
+  purgedBy: r.purged_by,
 })
 
 export interface SidebarViewRow {

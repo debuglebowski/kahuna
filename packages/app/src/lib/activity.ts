@@ -28,6 +28,11 @@ const LABELS: Record<string, string> = {
   AttachmentArchived: "archived a file",
   AttachmentRestored: "restored a file",
   AttachmentPurged: "deleted a file",
+  AttachmentMoved: "moved a file",
+  AttachmentVersionAdded: "uploaded a new version",
+  AttachmentVersionArchived: "archived a file version",
+  AttachmentVersionRestored: "restored a file version",
+  AttachmentVersionPurged: "deleted a file version",
   RecordArchived: "archived this record",
   RecordRestored: "restored this record",
   NoteCreated: "added a note",
@@ -46,6 +51,15 @@ const LABELS: Record<string, string> = {
   TaskArchived: "archived a task",
   TaskRestored: "restored a task",
   TaskPurged: "deleted a task",
+}
+
+/** "Contract.pdf · v3" — plus "from v1" for a restore-as-latest, and the note. */
+const versionSnippet = (p: Record<string, unknown>): string | null => {
+  const filename = typeof p.filename === "string" ? p.filename : null
+  if (!filename || typeof p.n !== "number") return filename
+  const from = typeof p.restoredFrom === "number" ? ` (restored from v${p.restoredFrom})` : ""
+  const note = typeof p.note === "string" && p.note ? ` — “${p.note}”` : ""
+  return `${filename} · v${p.n}${from}${note}`
 }
 
 export const eventLabel = (eventType: string): string =>
@@ -162,7 +176,13 @@ export const eventSnippet = (
     case "AttachmentArchived":
     case "AttachmentRestored":
     case "AttachmentPurged":
+    case "AttachmentMoved":
       return str(p.filename)
+    case "AttachmentVersionAdded":
+    case "AttachmentVersionArchived":
+    case "AttachmentVersionRestored":
+    case "AttachmentVersionPurged":
+      return versionSnippet(p)
     case "NoteCreated":
     case "NoteUpdated": {
       const body = str(p.body)
@@ -249,9 +269,24 @@ export const eventDetails = (
     case "AttachmentAdded":
     case "AttachmentArchived":
     case "AttachmentRestored":
-    case "AttachmentPurged": {
+    case "AttachmentPurged":
+    case "AttachmentMoved": {
       const filename = str(p.filename)
       return filename ? [{ label: "File", text: filename }] : []
+    }
+    case "AttachmentVersionAdded":
+    case "AttachmentVersionArchived":
+    case "AttachmentVersionRestored":
+    case "AttachmentVersionPurged": {
+      const out: { label: string; text: string }[] = []
+      const filename = str(p.filename)
+      if (filename) out.push({ label: "File", text: filename })
+      if (typeof p.n === "number") out.push({ label: "Version", text: `v${p.n}` })
+      if (typeof p.restoredFrom === "number")
+        out.push({ label: "Restored from", text: `v${p.restoredFrom}` })
+      const note = str(p.note)
+      if (note) out.push({ label: "Note", text: note })
+      return out
     }
     case "NoteCreated":
     case "NoteUpdated": {

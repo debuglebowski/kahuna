@@ -55,8 +55,11 @@ export const AUDITED_RPCS: Readonly<Record<string, Audited>> = {
   restoreField: ["schema.field.restored", "field"],
   deleteField: ["schema.field.deleted", "field"],
   reorderFields: ["schema.field.reordered", "concept"],
-  // admin-gated data deletion
+  // data deletion: bytes that are gone for good (record writers may delete a
+  // record's files and file versions, so these are not admin-gated)
   deleteRecordVersion: ["record.version.deleted", "record_version"],
+  deleteFile: ["attachment.deleted", "attachment"],
+  deleteFileVersion: ["attachment.version.deleted", "attachment"],
   // workspace configuration
   createTaskStatus: ["config.task_status.created", "task_status"],
   updateTaskStatus: ["config.task_status.updated", "task_status"],

@@ -21,6 +21,7 @@ import {
   type SidebarCondition,
   type SidebarViewBody,
   type TaskStatusCategory,
+  UPLOAD_NOTE_HEADER,
   uploadHeaders,
 } from "@kahunalabs/contract"
 import { Context, Effect, Layer, ManagedRuntime } from "effect"
@@ -37,6 +38,7 @@ export type {
   AnnotationType,
   ApprovalPolicy,
   Attachment,
+  AttachmentVersion,
   Automation,
   AutomationAction,
   AutomationDryRun,
@@ -114,6 +116,9 @@ export const uploadUrlFor = (owner: FileOwner): string =>
     ? `/api/records/${owner.recordId}/attachments${owner.fieldId ? `?field=${encodeURIComponent(owner.fieldId)}` : ""}`
     : `/api/buckets/${owner.bucketId}/attachments?shared=${owner.shared === false ? "false" : "true"}`
 
+/** Where a new version of a record file is uploaded (router.ts). */
+export const fileVersionUploadUrl = (id: string): string => `/api/attachments/${id}/versions`
+
 export type FileOwner =
   /** `fieldId` = upload straight into that file property of the record. */
   | { readonly recordId: string; readonly fieldId?: string }
@@ -129,18 +134,28 @@ export const MAX_UPLOAD_MB = MAX_UPLOAD_BYTES / (1024 * 1024)
  * over-cap file is refused HERE, before 100+ MB crosses the network only to be
  * answered with a 413.
  */
-const postFile = async (url: string, file: File): Promise<Response> => {
+const postFile = async (
+  url: string,
+  file: File,
+  extraHeaders: Record<string, string> = {},
+): Promise<Response> => {
   const tooLarge = () => new Error(`"${file.name}" is too large — the limit is ${MAX_UPLOAD_MB} MB`)
   if (file.size > MAX_UPLOAD_BYTES) throw tooLarge()
   const res = await fetch(url, {
     method: "POST",
     body: file,
-    headers: uploadHeaders(file),
+    headers: { ...uploadHeaders(file), ...extraHeaders },
   })
   if (!res.ok) {
     const body = (await res.json().catch(() => null)) as { error?: string } | null
     if (res.status === 413 || body?.error === "ATTACHMENT_TOO_LARGE") throw tooLarge()
-    throw new Error(body?.error ? `Upload failed: ${body.error}` : "Upload failed")
+    throw new Error(
+      body?.error === "FILE_VERSION_REFUSED"
+        ? "This file can't take a new version right now — reload and try again"
+        : body?.error
+          ? `Upload failed: ${body.error}`
+          : "Upload failed",
+    )
   }
   return res
 }
@@ -881,7 +896,27 @@ export const api = {
    *  so turning sharing off actually hides what's already there. */
   setBucketShared: (bucketId: string, shared: boolean) =>
     call((c) => c.setBucketShared({ bucketId, shared })),
-  /** Multipart upload onto a record or into a Files widget's own bucket.
+  // ── file versions (record files) ────────────────────────────────────────────
+  listFileVersions: (id: string) => call((c) => c.listFileVersions({ id })),
+  restoreFileVersionAsLatest: (id: string, n: number) =>
+    call((c) => c.restoreFileVersionAsLatest({ id, n })),
+  archiveFileVersion: (id: string, n: number) => call((c) => c.archiveFileVersion({ id, n })),
+  restoreFileVersion: (id: string, n: number) => call((c) => c.restoreFileVersion({ id, n })),
+  deleteFileVersion: (id: string, n: number) => call((c) => c.deleteFileVersion({ id, n })),
+  /** A new version of a record file (raw body, like an upload) with an optional
+   *  note. Callers refetch — the raw JSON body isn't schema-decoded. */
+  uploadFileVersion: async (id: string, file: File, note?: string): Promise<void> => {
+    const trimmed = note?.trim()
+    await postFile(
+      fileVersionUploadUrl(id),
+      file,
+      trimmed ? { [UPLOAD_NOTE_HEADER]: encodeURIComponent(trimmed) } : {},
+    )
+  },
+  /** One version's bytes; `inline` for the preview (same rules as a file). */
+  fileVersionUrl: (id: string, n: number, inline = false) =>
+    `/api/attachments/${id}/versions/${n}/download${inline ? "?inline=1" : ""}`,
+  /** Raw-body upload onto a record or into a Files widget's own bucket.
    *  Callers refetch their list — the raw JSON body isn't schema-decoded
    *  like RPC results, so don't return it. */
   uploadFile: async (owner: FileOwner, file: File): Promise<void> => {

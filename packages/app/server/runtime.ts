@@ -99,6 +99,8 @@ export const ERROR_MAP: Record<string, { status: number; code: string }> = {
   AnnotationNotFound: { status: 404, code: "NOT_FOUND" },
   AttachmentNotFound: { status: 404, code: "NOT_FOUND" },
   AttachmentTooLarge: { status: 413, code: "ATTACHMENT_TOO_LARGE" },
+  AttachmentVersionNotFound: { status: 404, code: "NOT_FOUND" },
+  AttachmentVersionRefused: { status: 409, code: "FILE_VERSION_REFUSED" },
   BlobError: { status: 500, code: "BLOB_ERROR" },
   TaskStatusNotFound: { status: 404, code: "NOT_FOUND" },
   TaskStatusNameConflict: { status: 409, code: "CONFLICT" },

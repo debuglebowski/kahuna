@@ -548,8 +548,11 @@ export const recordGraphLayouts = pgTable(
 )
 
 /**
- * Files — the binary side of the annotation substrate. Bytes live in the
- * BlobStore under `content_ref`; this row is the org-scoped metadata.
+ * Files — the binary side of the annotation substrate. This row is the FILE's
+ * identity (name, owner, property, archive state); its bytes are versions in
+ * `attachment_versions`, each under its own blob key. The latest version is the
+ * highest `n` — always live, since a new version is max + 1 and the latest can be
+ * neither archived nor deleted on its own.
  * `created_by` is a logical fk → bauth_user.id (drives mutate rights at the RPC
  * boundary). Archive hides, purge deletes the row + blob but keeps the event
  * tombstone.
@@ -596,9 +599,6 @@ export const attachments = pgTable(
     position: integer("position").notNull().default(0),
     stagedUntil: timestamp("staged_until", { withTimezone: true }),
     filename: text("filename").notNull(),
-    contentRef: text("content_ref").notNull(),
-    mimeType: text("mime_type"),
-    sizeBytes: bigint("size_bytes", { mode: "number" }),
     createdBy: text("created_by"),
     createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
     archivedAt: timestamp("archived_at", { withTimezone: true }),
@@ -627,6 +627,66 @@ export const attachments = pgTable(
     check("attachments_field_needs_record", sql`${t.fieldId} IS NULL OR ${t.recordId} IS NOT NULL`),
   ],
 )
+
+/**
+ * One version of a file. `n` counts per file from 1 and is never reused. Every
+ * version owns its own blob (`content_ref`) — "restore as latest" COPIES the bytes
+ * to a new key — so deleting a version never has to ask who else points at it.
+ *
+ * Per-version lifecycle mirrors the file's: archive (hidden, restorable, bytes
+ * kept) → restore, or → purge (bytes deleted). A purged version stays as a
+ * tombstone row (`purged_at` set) so numbers never shift and the history reads
+ * straight. The latest version is never archived or purged on its own; the
+ * whole file's archive/purge covers it. Rows go with their file (cascade); the
+ * caller collects `content_ref`s for blob deletion first.
+ */
+export const attachmentVersions = pgTable(
+  "attachment_versions",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    orgId: text("org_id").notNull(),
+    attachmentId: uuid("attachment_id")
+      .notNull()
+      .references(() => attachments.id, { onDelete: "cascade" }),
+    n: integer("n").notNull(),
+    contentRef: text("content_ref").notNull(),
+    /** The name it was uploaded under — the file itself keeps its first name. */
+    filename: text("filename").notNull(),
+    mimeType: text("mime_type"),
+    sizeBytes: bigint("size_bytes", { mode: "number" }),
+    note: text("note"),
+    /** Set ⇔ made by "restore as latest": the version whose bytes it copies. */
+    restoredFrom: integer("restored_from"),
+    createdBy: text("created_by"),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+    archivedAt: timestamp("archived_at", { withTimezone: true }),
+    archivedBy: text("archived_by"),
+    purgedAt: timestamp("purged_at", { withTimezone: true }),
+    purgedBy: text("purged_by"),
+  },
+  (t) => [
+    uniqueIndex("attachment_versions_n_uq").on(t.attachmentId, t.n),
+    index("attachment_versions_org_idx").on(t.orgId, t.attachmentId),
+  ],
+)
+
+/**
+ * Blob keys waiting to be deleted from the BlobStore. Every path that drops bytes
+ * enqueues the keys INSIDE its transaction, deletes them after commit, and
+ * removes the row once the store confirms; whatever fails (store down, crash
+ * between commit and delete) is retried by the retention tick. So a committed
+ * delete can never silently leave bytes behind.
+ *
+ * Deliberately NOT org-scoped-purged: deleting an org enqueues its keys here, and
+ * the queue must outlive the org to drain them.
+ */
+export const blobDeletions = pgTable("blob_deletions", {
+  contentRef: text("content_ref").primaryKey(),
+  orgId: text("org_id"),
+  enqueuedAt: timestamp("enqueued_at", { withTimezone: true }).notNull().defaultNow(),
+  attempts: integer("attempts").notNull().default(0),
+  lastError: text("last_error"),
+})
 
 /**
  * The cross-cutting **annotation layer** — notes and tasks that hang off any

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest"
-import { filePreviewKind, uploadTarget } from "./files"
+import { canMutateFile, filePreviewKind, uploadTarget } from "./files"
 
 describe("filePreviewKind", () => {
   it.each([
@@ -83,5 +83,17 @@ describe("uploadTarget", () => {
       uploadTarget({ scope: "recordVersion", recordVersionId: "i1", allowUpload: false }),
     ).toBeNull()
     expect(uploadTarget({ scope: "org", allowUpload: false }, REC)).toBeNull()
+  })
+})
+
+describe("canMutateFile", () => {
+  const member = { userId: "u1", admin: false }
+  it("a record file is any record writer's (the server refuses readers)", () => {
+    expect(canMutateFile({ createdBy: "someone", recordId: "r1" }, member)).toBe(true)
+  })
+  it("a widget file is its uploader's or an admin's", () => {
+    expect(canMutateFile({ createdBy: "someone", recordId: null }, member)).toBe(false)
+    expect(canMutateFile({ createdBy: "u1", recordId: null }, member)).toBe(true)
+    expect(canMutateFile({ createdBy: "someone" }, { userId: "u2", admin: true })).toBe(true)
   })
 })

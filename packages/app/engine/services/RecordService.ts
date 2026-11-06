@@ -34,6 +34,7 @@ import {
 } from "../errors"
 import { foldEvents } from "../projection/fold"
 import { applyEvent, type FoldState } from "../projection/reducer"
+import { enqueueBlobDeletions, flushBlobDeletions, versionRefsWhere } from "./attachmentSql"
 import { ComputedFields } from "./ComputedFields"
 import { ConceptService } from "./ConceptService"
 import { EventStore } from "./EventStore"
@@ -349,25 +350,29 @@ export class RecordService extends Context.Service<RecordService>()("engine/Reco
         }
       })
 
-    /** Purge an emptied lineage: its files (rows now, blobs after commit — an
-     *  orphan blob is harmless; a dangling row would not be) then the record row
-     *  itself. Returns the blob refs for the post-commit sweep. */
+    /** Purge an emptied lineage: its files — every version of every file,
+     *  archived included; keys queued now, bytes deleted after commit
+     *  (attachmentSql.ts) — then the record row itself. Returns the blob refs
+     *  for the post-commit flush. */
     const purgeEmptiedRecord = (orgId: string, recordId: string) =>
       Effect.gen(function* () {
-        const refs = yield* sql<{ readonly content_ref: string }>`
-          SELECT content_ref FROM attachments WHERE org_id = ${orgId} AND record_id = ${recordId}`
+        const refs = yield* versionRefsWhere(
+          sql,
+          sql`a.org_id = ${orgId} AND a.record_id = ${recordId}`,
+        )
+        yield* enqueueBlobDeletions(sql, orgId, refs)
         yield* sql`DELETE FROM attachments WHERE org_id = ${orgId} AND record_id = ${recordId}`
         // INBOUND mentions of this lineage: the `target_record_id` FK would block the
         // record delete below. (Outbound rows are keyed by record version id and are gone
         // with the record version rows already.)
         yield* sql`DELETE FROM mentions WHERE org_id = ${orgId} AND target_record_id = ${recordId}`
         yield* sql`DELETE FROM records WHERE org_id = ${orgId} AND id = ${recordId}`
-        return refs.map((r) => r.content_ref)
+        return refs
       })
 
-    /** Best-effort blob removal AFTER the enclosing transaction committed. */
-    const sweepBlobs = (refs: ReadonlyArray<string>) =>
-      Effect.forEach(refs, (r) => blob.del(r).pipe(Effect.ignore), { discard: true })
+    /** Blob removal AFTER the enclosing transaction committed; failures stay
+     *  queued for the retention tick's drain. */
+    const sweepBlobs = (refs: ReadonlyArray<string>) => flushBlobDeletions(sql, blob, refs)
 
     /** Enforce `config.unique` over a validated payload: no other record of the
      *  concept may hold the same value — archived rows included, so only a

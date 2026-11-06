@@ -48,6 +48,7 @@ const ORG_SCOPED_TABLES: ReadonlyArray<string> = [
   "annotation_fields",
   "task_statuses",
   "task_priorities",
+  "attachment_versions",
   "attachments",
   // automations (runs reference automations)
   "automation_runs",
@@ -80,13 +81,19 @@ const ORG_SCOPED_TABLES: ReadonlyArray<string> = [
 /**
  * Delete every engine-owned row for an org — the inverse of the create-time
  * seed. Throws on failure so `beforeDeleteOrganization` aborts the whole
- * deletion. (Blob payloads behind attachments are left in storage — harmless,
- * content-addressed.)
+ * deletion. Every file version's bytes are queued in `blob_deletions` in the
+ * same transaction; the retention tick deletes them from the store.
  */
 async function purgeOrgEngineData(orgId: string): Promise<void> {
   const client = await pool.connect()
   try {
     await client.query("BEGIN")
+    await client.query(
+      `INSERT INTO blob_deletions (content_ref, org_id)
+       SELECT content_ref, org_id FROM attachment_versions WHERE org_id = $1 AND purged_at IS NULL
+       ON CONFLICT (content_ref) DO NOTHING`,
+      [orgId],
+    )
     for (const table of ORG_SCOPED_TABLES) {
       await client.query(`DELETE FROM ${table} WHERE org_id = $1`, [orgId])
     }
@@ -99,7 +106,11 @@ async function purgeOrgEngineData(orgId: string): Promise<void> {
   }
 }
 
-export { ORG_SCOPED_TABLES }
+/** Carry `org_id` but deliberately survive org deletion. `blob_deletions` is the
+ *  queue the deletion itself fills: it must outlive the org to drain its bytes. */
+const ORG_SCOPED_KEPT: ReadonlyArray<string> = ["blob_deletions"]
+
+export { ORG_SCOPED_KEPT, ORG_SCOPED_TABLES }
 
 /**
  * BetterAuth owns Tier-0 identity: user / session / account / verification plus

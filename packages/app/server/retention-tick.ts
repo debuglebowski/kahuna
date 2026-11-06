@@ -1,6 +1,6 @@
 import { Duration, Effect, Schedule } from "effect"
 import type { Pool } from "pg"
-import { sweepExpiredStaged } from "#engine"
+import { drainBlobDeletions, sweepExpiredStaged } from "#engine"
 import { pool } from "./db"
 import { AppRuntime } from "./runtime"
 
@@ -218,6 +218,14 @@ const tickOnce = Effect.gen(function* () {
     ),
   )
   if (staged > 0) yield* Effect.logInfo("swept expired staged uploads", { staged })
+  // Blob deletions a purge queued but couldn't finish (store down, crash after
+  // commit) — and every org deletion's bytes. Retried each tick until confirmed.
+  const blobs = yield* drainBlobDeletions().pipe(
+    Effect.catchCause((cause) =>
+      Effect.logError("blob deletion drain error", cause).pipe(Effect.as(0)),
+    ),
+  )
+  if (blobs > 0) yield* Effect.logInfo("deleted queued blobs", { blobs })
 })
 
 let started = false

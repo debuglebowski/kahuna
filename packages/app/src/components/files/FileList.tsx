@@ -7,17 +7,20 @@ import {
   File,
   FileImage,
   FileText,
+  FileUp,
+  History,
   Trash2,
   UploadCloud,
 } from "lucide-react"
 import { type DragEvent, type ReactNode, useRef, useState } from "react"
 import { relativeTime } from "../../lib/activity"
-import { type Attachment, api, type FileOwner } from "../../lib/api"
+import { type Attachment, type AttachmentVersion, api, type FileOwner } from "../../lib/api"
 import { useSession } from "../../lib/auth-client"
 import { fileKind, filePreviewKind, formatBytes } from "../../lib/files"
 import { useIsAdmin } from "../../pages/settings/SettingsLayout"
 import { MemberAvatar, memberLabel, type OrgMember } from "../record/AssigneePicker"
-import { ConfirmDialog, IconButton, Modal } from "../ui"
+import { Badge, ConfirmDialog, IconButton, Modal } from "../ui"
+import { FileVersionsModal, UploadVersionModal } from "./FileVersions"
 
 /**
  * The shared Files renderer — list rows or a thumbnail gallery — used by the
@@ -54,17 +57,37 @@ export function useFileViewer(): { userId: string | undefined; admin: boolean } 
  * otherwise run script with the app's session — there is no extension allowlist on
  * upload). `<object>` gives a PDF no script access to this document either way.
  */
-function FilePreview({ file, onClose }: { file: Attachment; onClose: () => void }) {
-  const kind = filePreviewKind(file)
+export function FilePreview({
+  file,
+  onClose,
+  version,
+  extraActions,
+}: {
+  file: Pick<Attachment, "id" | "filename" | "mimeType" | "sizeBytes">
+  onClose: () => void
+  /** Preview this version of the file instead of its latest. */
+  version?: Pick<AttachmentVersion, "n" | "filename" | "mimeType" | "sizeBytes">
+  /** More header actions (the versions modal adds "Restore as latest"). */
+  extraActions?: ReactNode
+}) {
+  const shown = version ?? file
+  const kind = filePreviewKind(shown)
+  const inlineUrl = version
+    ? api.fileVersionUrl(file.id, version.n, true)
+    : api.fileInlineUrl(file.id)
+  const downloadUrl = version
+    ? api.fileVersionUrl(file.id, version.n)
+    : api.fileDownloadUrl(file.id)
   return (
     <Modal
       title={
         <span className="flex min-w-0 items-baseline gap-2">
-          <span className="truncate" title={file.filename}>
-            {file.filename}
+          <span className="truncate" title={shown.filename}>
+            {shown.filename}
           </span>
+          {version && <Badge tone="blue">v{version.n}</Badge>}
           <span className="shrink-0 text-xs font-normal text-muted-foreground">
-            {formatBytes(file.sizeBytes)}
+            {formatBytes(shown.sizeBytes)}
           </span>
         </span>
       }
@@ -74,8 +97,9 @@ function FilePreview({ file, onClose }: { file: Attachment; onClose: () => void 
       // shown, and putting them here leaves the whole bottom edge to the preview.
       actions={
         <>
+          {extraActions}
           <a
-            href={api.fileInlineUrl(file.id)}
+            href={inlineUrl}
             target="_blank"
             rel="noreferrer"
             className="inline-flex items-center gap-1.5 rounded-md border border-border px-2.5 py-1 text-sm font-normal text-muted-foreground transition hover:text-foreground"
@@ -83,8 +107,8 @@ function FilePreview({ file, onClose }: { file: Attachment; onClose: () => void 
             <ExternalLink size={14} /> Open in new tab
           </a>
           <a
-            href={api.fileDownloadUrl(file.id)}
-            download={file.filename}
+            href={downloadUrl}
+            download={shown.filename}
             className="inline-flex items-center gap-1.5 rounded-md border border-border px-2.5 py-1 text-sm font-normal text-muted-foreground transition hover:text-foreground"
           >
             <Download size={14} /> Download
@@ -100,8 +124,8 @@ function FilePreview({ file, onClose }: { file: Attachment; onClose: () => void 
           // Fill the pane, never crop: `object-contain` inside max-h/max-w-full
           // scales a big scan down to fit and leaves a small one at its own size.
           <img
-            src={api.fileInlineUrl(file.id)}
-            alt={file.filename}
+            src={inlineUrl}
+            alt={shown.filename}
             className="max-h-full max-w-full object-contain"
           />
         ) : kind === "pdf" ? (
@@ -109,9 +133,9 @@ function FilePreview({ file, onClose }: { file: Attachment; onClose: () => void 
           // -document icon instead of the file. `<object>` still can't script this
           // page. Its fallback body shows when there's no PDF viewer at all.
           <object
-            data={api.fileInlineUrl(file.id)}
+            data={inlineUrl}
             type="application/pdf"
-            aria-label={file.filename}
+            aria-label={shown.filename}
             className="h-full w-full rounded-lg bg-background"
           >
             <p className="px-6 py-16 text-center text-sm text-muted-foreground">
@@ -120,8 +144,8 @@ function FilePreview({ file, onClose }: { file: Attachment; onClose: () => void 
           </object>
         ) : kind === "text" ? (
           <iframe
-            src={api.fileInlineUrl(file.id)}
-            title={file.filename}
+            src={inlineUrl}
+            title={shown.filename}
             // Text renders fine sandboxed, and the sandbox matters: uploads accept
             // any extension, so an .html served from our origin would otherwise run
             // script with the app's session.
@@ -148,6 +172,10 @@ function FileActions({
   onChanged: () => void
 }) {
   const [confirmDelete, setConfirmDelete] = useState(false)
+  const [versions, setVersions] = useState(false)
+  const [newVersion, setNewVersion] = useState(false)
+  // Versions are a record file's (a widget's own files have none).
+  const versioned = !!file.recordId
   const archive = useMutation({
     mutationFn: () => (file.archivedAt ? api.restoreFile(file.id) : api.archiveFile(file.id)),
     onSuccess: onChanged,
@@ -163,6 +191,16 @@ function FileActions({
       >
         <Download size={13} />
       </a>
+      {versioned && canMutate && !file.archivedAt && (
+        <IconButton aria-label="Upload new version" onClick={() => setNewVersion(true)}>
+          <FileUp size={13} />
+        </IconButton>
+      )}
+      {versioned && (
+        <IconButton aria-label="Version history" onClick={() => setVersions(true)}>
+          <History size={13} />
+        </IconButton>
+      )}
       {canMutate && (
         <>
           <IconButton
@@ -179,13 +217,35 @@ function FileActions({
       {confirmDelete && (
         <ConfirmDialog
           title="Delete file"
-          message={`Permanently delete "${file.filename}"? This can't be undone.`}
+          message={
+            file.versionCount > 1 || file.version > 1
+              ? `Permanently delete "${file.filename}" and all its versions? This can't be undone.`
+              : `Permanently delete "${file.filename}"? This can't be undone.`
+          }
           confirmLabel="Delete"
           confirmVariant="danger"
           pending={del.isPending}
           error={del.error ? (del.error as Error).message : undefined}
           onConfirm={() => del.mutate()}
           onCancel={() => setConfirmDelete(false)}
+        />
+      )}
+      {newVersion && (
+        <UploadVersionModal
+          file={file}
+          onClose={() => setNewVersion(false)}
+          onUploaded={() => {
+            setNewVersion(false)
+            onChanged()
+          }}
+        />
+      )}
+      {versions && (
+        <FileVersionsModal
+          file={file}
+          canMutate={canMutate}
+          onClose={() => setVersions(false)}
+          onChanged={onChanged}
         />
       )}
     </span>
@@ -277,7 +337,8 @@ export function FileList({
       {previewModal}
       {files.map((f) => {
         const Icon = KIND_ICON[fileKind(f.mimeType, f.filename)]
-        const uploader = byUser && f.createdBy ? byUser.get(f.createdBy) : undefined
+        // The latest version's uploader and time — what the size and download are.
+        const uploader = byUser && f.versionCreatedBy ? byUser.get(f.versionCreatedBy) : undefined
         return (
           <div
             key={f.id}
@@ -318,9 +379,10 @@ export function FileList({
                 {f.filename}
               </button>
               <p className="flex items-center gap-1.5 text-xs text-muted-foreground">
+                {f.version > 1 && <Badge tone="blue">v{f.version}</Badge>}
                 <span>{formatBytes(f.sizeBytes)}</span>
-                <span title={new Date(f.createdAt).toLocaleString()}>
-                  · {relativeTime(new Date(f.createdAt))}
+                <span title={new Date(f.versionCreatedAt).toLocaleString()}>
+                  · {relativeTime(new Date(f.versionCreatedAt))}
                 </span>
                 {byUser && (
                   <span className="flex items-center gap-1">

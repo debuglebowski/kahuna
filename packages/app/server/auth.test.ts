@@ -4,7 +4,7 @@ import path from "node:path"
 import { Effect } from "effect"
 import { describe, expect, it } from "vitest"
 import { ConceptService, FieldService, RecordService } from "#engine"
-import { auth, ORG_SCOPED_TABLES } from "./auth"
+import { auth, ORG_SCOPED_KEPT, ORG_SCOPED_TABLES } from "./auth"
 import { createUserDirect } from "./provision"
 import { runEngineOrThrow, systemScope } from "./runtime"
 import { seedKahuna } from "./seed/seed"
@@ -147,7 +147,9 @@ describe("org deletion purges every org-scoped table", () => {
     }
     expect(declared.length).toBeGreaterThan(20)
 
-    const missing = declared.filter((t) => !ORG_SCOPED_TABLES.includes(t))
+    const missing = declared.filter(
+      (t) => !ORG_SCOPED_TABLES.includes(t) && !ORG_SCOPED_KEPT.includes(t),
+    )
     expect(
       missing,
       `these org-scoped tables are not purged on org deletion: ${missing.join(", ")}`,

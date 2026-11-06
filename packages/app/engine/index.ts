@@ -77,6 +77,7 @@ export {
 } from "./services/AnnotationFieldService"
 export { AnnotationService, type ListTasksFilter } from "./services/AnnotationService"
 export {
+  type AddVersionInput,
   AttachmentService,
   type ListFilesFilter,
   MAX_UPLOAD_BYTES,
@@ -89,6 +90,7 @@ export {
   nextRunAfter,
   RATE_CAP_PER_MIN,
 } from "./services/AutomationService"
+export { drainBlobDeletions } from "./services/attachmentSql"
 export { ComputedFields } from "./services/ComputedFields"
 export { ConceptService } from "./services/ConceptService"
 export { DashboardService } from "./services/DashboardService"

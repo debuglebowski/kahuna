@@ -2,6 +2,7 @@ import type { PgClient } from "@effect/sql-pg"
 import { Effect } from "effect"
 import type { Attachment, Field, Id } from "../domain/types"
 import { AttachmentNotFound, FieldNotFound, FieldValidationError } from "../errors"
+import { returningAttachments } from "./attachmentSql"
 import type { EventStore } from "./EventStore"
 import { OrgContext } from "./OrgContext"
 import { type AttachmentRow, toAttachment } from "./rows"
@@ -92,11 +93,13 @@ export const nextPosition = (sql: Sql, recordId: Id, fieldId: Id) =>
 export const displace = (sql: Sql, events: EventStore["Service"], keep: Attachment) =>
   Effect.gen(function* () {
     const { orgId } = yield* OrgContext
-    const rows = yield* sql<AttachmentRow>`
-      UPDATE attachments SET archived_at = now()
-      WHERE org_id = ${orgId} AND record_id = ${keep.recordId} AND field_id = ${keep.fieldId}
-        AND id <> ${keep.id} AND archived_at IS NULL
-      RETURNING *`
+    const rows = yield* sql<AttachmentRow>`${returningAttachments(
+      sql,
+      sql`UPDATE attachments SET archived_at = now()
+        WHERE org_id = ${orgId} AND record_id = ${keep.recordId} AND field_id = ${keep.fieldId}
+          AND id <> ${keep.id} AND archived_at IS NULL
+        RETURNING *`,
+    )}`
     for (const row of rows) {
       const a = toAttachment(row)
       yield* events.append({
@@ -187,12 +190,14 @@ export const claimStaged = (
       for (const [position, id] of ids.entries()) {
         if (seen.has(id)) return yield* Effect.fail(new AttachmentNotFound({ attachmentId: id }))
         seen.add(id)
-        const rows = yield* sql<AttachmentRow>`
-          UPDATE attachments
-          SET record_id = ${recordId}, field_id = ${field.id}, position = ${position}, staged_until = NULL
-          WHERE org_id = ${orgId} AND id = ${id} AND created_by = ${actor}
-            AND staged_until IS NOT NULL AND staged_until > now() AND archived_at IS NULL
-          RETURNING *`
+        const rows = yield* sql<AttachmentRow>`${returningAttachments(
+          sql,
+          sql`UPDATE attachments
+            SET record_id = ${recordId}, field_id = ${field.id}, position = ${position}, staged_until = NULL
+            WHERE org_id = ${orgId} AND id = ${id} AND created_by = ${actor}
+              AND staged_until IS NOT NULL AND staged_until > now() AND archived_at IS NULL
+            RETURNING *`,
+        )}`
         const row = rows[0]
         if (!row) return yield* Effect.fail(new AttachmentNotFound({ attachmentId: id }))
         const a = toAttachment(row)

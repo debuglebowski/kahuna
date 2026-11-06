@@ -12,7 +12,7 @@ import * as uc from "./use-cases"
 /**
  * File properties end to end, through the REAL entry points: the multipart upload
  * route (`?field=`) and the typed RPC handler, with two sessions (owner + member)
- * so the uploader-or-admin rule is distinguishable from "nobody checked".
+ * so "any record writer" is checked against a second, non-uploading member.
  */
 
 const upload = async (cookie: string, recordId: string, name: string, fieldId?: string) => {
@@ -129,11 +129,14 @@ describe("file properties (HTTP + RPC)", () => {
       )
       expect(reordered.map((f) => f.filename)).toEqual(["b.pdf", "a.pdf"])
 
-      // Archive: uploader or admin — the member may not archive the owner's file…
-      expect(await codeOf(s.asMember.call((c) => c.archiveFile({ id: a.body.id as string })))).toBe(
-        "FORBIDDEN",
+      // Archive/restore: any record writer — the member may archive the owner's
+      // file, and restore it.
+      const archivedByMember = await s.asMember.call((c) =>
+        c.archiveFile({ id: a.body.id as string }),
       )
-      // …but any writer may MOVE anyone's file (nothing is deleted), out and back.
+      expect(archivedByMember.archivedAt).not.toBeNull()
+      await s.asMember.call((c) => c.restoreFile({ id: a.body.id as string }))
+      // Any writer may MOVE anyone's file too (nothing is deleted), out and back.
       const out = await s.asMember.call((c) =>
         c.moveFile({ id: a.body.id as string, fieldId: null }),
       )

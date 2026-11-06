@@ -61,7 +61,7 @@ export function FileFieldEditor({
         <FileRow
           key={f.id}
           file={f}
-          canRemove={!readOnly && canMutateFile(f, viewer)}
+          canRemove={!readOnly && canMutateFile({ ...f, recordId: recordVersion.recordId }, viewer)}
           onRemove={() => archive.mutate(f.id)}
           onUp={!readOnly && multiple && i > 0 ? () => move(i, i - 1) : undefined}
           onDown={!readOnly && multiple && i < files.length - 1 ? () => move(i, i + 1) : undefined}

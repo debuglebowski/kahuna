@@ -462,6 +462,33 @@ export type EventPayload =
       /** The file property it belongs to, when it is one's value. */
       readonly fieldId?: Id
     }
+  // File versions (record files only — see schema.ts `attachment_versions`).
+  // Same stream as the file's own events. `n` = the version acted on; Added
+  // carries `restoredFrom` when it was made by "restore as latest". Restored =
+  // un-archived, mirroring AttachmentRestored for the whole file.
+  | {
+      readonly _tag: "AttachmentVersionAdded"
+      readonly attachmentId: Id
+      readonly filename: string
+      readonly n: number
+      /** The name this version was uploaded under. */
+      readonly versionFilename: string
+      readonly note?: string
+      readonly restoredFrom?: number
+      readonly subjectId?: Id
+      readonly fieldId?: Id
+    }
+  | {
+      readonly _tag:
+        | "AttachmentVersionArchived"
+        | "AttachmentVersionRestored"
+        | "AttachmentVersionPurged"
+      readonly attachmentId: Id
+      readonly filename: string
+      readonly n: number
+      readonly subjectId?: Id
+      readonly fieldId?: Id
+    }
   // A record file moved into, out of, or between file properties on its record
   // (`fieldId` null = back to a loose Files-panel file). Reordering within one
   // property is presentation only and emits nothing (like field reorder).
@@ -669,7 +696,9 @@ export interface Attachment {
   /** Set ⇔ a STAGED upload (no owner yet, uploader-only): when it expires
    *  unless a `createRecord({ files })` claims it. */
   readonly stagedUntil: Date | null
+  /** The file's name — its first upload's, kept across versions. */
   readonly filename: string
+  /** Bytes of the LATEST version (`version`). */
   readonly contentRef: string
   readonly mimeType: string | null
   readonly sizeBytes: number | null
@@ -677,6 +706,35 @@ export interface Attachment {
   readonly createdBy: string | null
   readonly createdAt: Date
   readonly archivedAt: Date | null
+  /** Latest version number (highest `n`). */
+  readonly version: number
+  /** Live versions (neither archived nor purged), the latest included. */
+  readonly versionCount: number
+  /** When / by whom the latest version was uploaded (= the file's for v1). */
+  readonly versionCreatedAt: Date
+  readonly versionCreatedBy: string | null
+}
+
+/** One version of a file — see schema.ts `attachment_versions`. */
+export interface AttachmentVersion {
+  readonly id: Id
+  readonly attachmentId: Id
+  readonly n: number
+  readonly contentRef: string
+  /** The name this version was uploaded under. */
+  readonly filename: string
+  readonly mimeType: string | null
+  readonly sizeBytes: number | null
+  readonly note: string | null
+  /** Set ⇔ made by "restore as latest": the version it copies. */
+  readonly restoredFrom: number | null
+  readonly createdBy: string | null
+  readonly createdAt: Date
+  readonly archivedAt: Date | null
+  readonly archivedBy: string | null
+  /** Set ⇔ bytes deleted; the row stays as a tombstone. */
+  readonly purgedAt: Date | null
+  readonly purgedBy: string | null
 }
 
 // ── shared filter conditions ───────────────────────────────────────────────────

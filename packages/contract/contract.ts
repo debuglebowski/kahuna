@@ -374,6 +374,9 @@ export const MAX_UPLOAD_BYTES = 100 * 1024 * 1024
  *  percent-encoded (`encodeURIComponent`) — header values are Latin-1. */
 export const UPLOAD_FILENAME_HEADER = "x-file-name"
 
+/** A new file VERSION's optional note, percent-encoded like the filename. */
+export const UPLOAD_NOTE_HEADER = "x-version-note"
+
 /**
  * The headers of an upload request (body = the raw file) — the ONE spelling of
  * the wire format, used by the SPA and the CLI alike so neither can drift from
@@ -408,13 +411,51 @@ export const Attachment = Schema.Struct({
   filename: Schema.String,
   mimeType: Schema.NullOr(Schema.String),
   sizeBytes: Schema.NullOr(Schema.Number),
-  /** Uploader (bauth_user.id); drives archive/delete rights (uploader or admin). */
+  /** Uploader (bauth_user.id). Record files: anyone who may write the record
+   *  may archive/delete; widget files: the uploader or an admin. */
   createdBy: Schema.NullOr(Schema.String),
   createdAt: Schema.DateFromString,
   /** Archive marker: non-null = archived (hidden from the live list, restorable). */
   archivedAt: Schema.NullOr(Schema.DateFromString),
+  /** Latest version number; `mimeType`/`sizeBytes` and the download are its. */
+  version: Schema.Number,
+  /** Live versions (neither archived nor deleted), the latest included. */
+  versionCount: Schema.Number,
+  /** When / by whom the latest version was uploaded (= the file's for v1). */
+  versionCreatedAt: Schema.DateFromString,
+  versionCreatedBy: Schema.NullOr(Schema.String),
 })
 export type Attachment = typeof Attachment.Type
+
+/** One version of a record file. `n` counts from 1 and is never reused; a
+ *  deleted version stays as a tombstone (`purgedAt` set, no bytes). The highest
+ *  `n` is the latest — never archived or deleted on its own. Bytes: GET
+ *  /api/attachments/:id/versions/:n/download[?inline]. */
+export const AttachmentVersion = Schema.Struct({
+  attachmentId: Schema.String,
+  n: Schema.Number,
+  /** The name this version was uploaded under (the file keeps its first name). */
+  filename: Schema.String,
+  mimeType: Schema.NullOr(Schema.String),
+  sizeBytes: Schema.NullOr(Schema.Number),
+  note: Schema.NullOr(Schema.String),
+  /** Set ⇔ made by "restore as latest": the version whose bytes it copies. */
+  restoredFrom: Schema.NullOr(Schema.Number),
+  createdBy: Schema.NullOr(Schema.String),
+  createdAt: Schema.DateFromString,
+  archivedAt: Schema.NullOr(Schema.DateFromString),
+  archivedBy: Schema.NullOr(Schema.String),
+  purgedAt: Schema.NullOr(Schema.DateFromString),
+  purgedBy: Schema.NullOr(Schema.String),
+})
+export type AttachmentVersion = typeof AttachmentVersion.Type
+
+/** A version change's result: the file (new latest / counts) and the version. */
+export const AttachmentVersionChange = Schema.Struct({
+  attachment: Attachment,
+  version: AttachmentVersion,
+})
+export type AttachmentVersionChange = typeof AttachmentVersionChange.Type
 
 /**
  * A file property's value, as it appears in `RecordVersion.state[fieldId]` on
@@ -2587,7 +2628,7 @@ export class KahunaRpcs extends RpcGroup.make(
     error: RpcError,
   }),
   // ── annotation layer: files ───────────────────────────────────────────────────
-  // Metadata only — the bytes ride plain HTTP (multipart POST /api/records/:id/
+  // Metadata only — the bytes ride plain HTTP (raw-body POST /api/records/:id/
   // attachments or /api/buckets/:id/attachments, binary GET /api/attachments/:id/
   // download). Exactly one scope: recordId (or recordVersionId, resolved to its lineage
   // server-side — the Files widget stores a record version ref) = one record;
@@ -2609,8 +2650,7 @@ export class KahunaRpcs extends RpcGroup.make(
   // record upload route. `moveFile` puts an existing record file into a property
   // of the same record, out of one (`fieldId: null` → a loose Files-panel file),
   // or between two; into a single-file property it REPLACES (the old value is
-  // archived). Anyone who may write the record (archive/delete stay uploader or
-  // admin).
+  // archived). Anyone who may write the record.
   Rpc.make("moveFile", {
     payload: { id: Schema.String, fieldId: Schema.NullOr(Schema.String) },
     success: Attachment,
@@ -2638,10 +2678,43 @@ export class KahunaRpcs extends RpcGroup.make(
     success: Attachment,
     error: RpcError,
   }),
-  // Hard delete (purge): row + blob gone, the event tombstone stays.
+  // Hard delete (purge): row + every version's bytes gone, the event tombstone
+  // stays. Record files: anyone who may write the record; widget files: the
+  // uploader or an admin (same for archive/restore).
   Rpc.make("deleteFile", {
     payload: { id: Schema.String },
     success: Attachment,
+    error: RpcError,
+  }),
+  // ── file versions (record files only; anyone who may write the record) ─────
+  // Upload a new version: raw-body POST /api/attachments/:id/versions (headers as
+  // an upload, plus UPLOAD_NOTE_HEADER). Reading needs read access to the record.
+  Rpc.make("listFileVersions", {
+    payload: { id: Schema.String },
+    success: Schema.Array(AttachmentVersion),
+    error: RpcError,
+  }),
+  // A NEW latest version with version `n`'s bytes (copied). History is kept.
+  Rpc.make("restoreFileVersionAsLatest", {
+    payload: { id: Schema.String, n: Schema.Number },
+    success: AttachmentVersionChange,
+    error: RpcError,
+  }),
+  // Archive / un-archive one version (not the latest).
+  Rpc.make("archiveFileVersion", {
+    payload: { id: Schema.String, n: Schema.Number },
+    success: AttachmentVersionChange,
+    error: RpcError,
+  }),
+  Rpc.make("restoreFileVersion", {
+    payload: { id: Schema.String, n: Schema.Number },
+    success: AttachmentVersionChange,
+    error: RpcError,
+  }),
+  // Delete an ARCHIVED version's bytes for good; the row stays as a tombstone.
+  Rpc.make("deleteFileVersion", {
+    payload: { id: Schema.String, n: Schema.Number },
+    success: AttachmentVersionChange,
     error: RpcError,
   }),
   // Purge a whole widget bucket — used when a Files widget or its dashboard is

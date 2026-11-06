@@ -56,6 +56,7 @@ per-org TTL setting and is cleared on disconnect.
 | `events` | Append-only source of truth. Every record state is derived from it, and it feeds live sync and automations. Purging it would break replay and history. |
 | `records`, `record_versions` | The business data itself, including versions. Governed by the product's archive and purge actions, not by age. |
 | `annotations` | Notes, tasks and activity attached to records; they belong to the record. |
+| `attachments`, `attachment_versions` | Files and every version of them belong to their record. Purging the record (or the file) deletes every version's bytes, archived ones included. A deleted single version keeps a metadata row (who, when) with no bytes. |
 | `automation_runs` | Run history that automations and their users rely on. |
 | Live, in-sync mirrors (calendar events, Linear issues, PostHog person metrics) | Kept current by sync, and removed on upstream delete or disconnect. Age alone says nothing about whether they are still valid. |
 
@@ -77,3 +78,12 @@ records (for example GDPR Art. 6(1)(c) and (f), and Art. 17(3)(b) and (e) for
 legal obligations and legal claims). Operators should record this ground in
 their own retention schedule and may lengthen or shorten the periods with the
 env vars to match their policy.
+
+## Deleted file bytes
+
+Every path that drops file bytes (file, version, widget bucket, record, staged
+upload, org deletion) queues the blob keys in `blob_deletions` in the same
+transaction, deletes them right after commit, and leaves any failure queued. This
+job retries the queue each run until the store confirms, so a committed delete
+never silently leaves bytes behind. Version names and notes stay in the event log
+like other file events.
