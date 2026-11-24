@@ -1,8 +1,8 @@
 import { useLiveQuery } from "@tanstack/react-db"
 import { useMutation } from "@tanstack/react-query"
-import { ListTodo } from "lucide-react"
+import { ArrowRight, ListTodo } from "lucide-react"
 import { useMemo, useState } from "react"
-import { useNavigate } from "react-router-dom"
+import { Link, useNavigate } from "react-router-dom"
 import { isOverdue } from "@/components/record/DueDateControl"
 import { Dot } from "@/components/record/StatusSelect"
 import { Spinner } from "@/components/ui"
@@ -18,11 +18,16 @@ import {
 } from "@/lib/collections"
 import { formatDateValue } from "@/lib/dates"
 import { recordHref } from "@/lib/recordHref"
-import { openTasksFor } from "@/lib/taskGroups"
+import { daysOverdue, openTasksFor } from "@/lib/taskGroups"
 import { pickWelcome } from "@/lib/welcomeMessages"
 
+/** How many tasks the overview previews; the full list lives on /tasks. */
+const PREVIEW = 5
+
 /**
- * The landing page (`/`): a random big-title greeting plus the viewer's tasks.
+ * The landing page (`/`): a one-screen snack — a random big-title greeting, a
+ * row of task metrics, and the viewer's most urgent open tasks (soonest due
+ * first, capped at PREVIEW) with a link through to /tasks for the rest.
  * "Mine" = open tasks from the global annotation layer (cross-record) assigned to
  * the session user — done and archived tasks drop off the list.
  */
@@ -45,15 +50,23 @@ export function Overview() {
   const statusById = useMemo(() => new Map(statuses.map((s) => [s.id, s])), [statuses])
   const doneStatus = statuses.find((s) => s.category === "done" && !s.archivedAt)
 
-  const mine = useMemo(() => {
+  const { mine, metrics } = useMemo(() => {
     const uid = me?.id
-    if (!uid) return []
-    return openTasksFor(
-      tasksQ.data ?? [],
-      uid,
-      (t) => statusById.get(t.statusId ?? "")?.category,
-      new Date(),
-    )
+    const now = new Date()
+    const mine = uid
+      ? openTasksFor(tasksQ.data ?? [], uid, (t) => statusById.get(t.statusId ?? "")?.category, now)
+      : []
+    // Day offsets relative to today: >0 overdue, 0 today, <0 future.
+    const offsets = mine.flatMap((t) => (t.dueAt ? [daysOverdue(t.dueAt, now)] : []))
+    return {
+      mine,
+      metrics: [
+        { label: "Open", value: mine.length },
+        { label: "Overdue", value: offsets.filter((d) => d > 0).length, alarm: true },
+        { label: "Due today", value: offsets.filter((d) => d === 0).length },
+        { label: "Next 7 days", value: offsets.filter((d) => d < 0 && d >= -7).length },
+      ],
+    }
   }, [tasksQ.data, statusById, me?.id])
 
   const complete = useMutation({
@@ -81,7 +94,7 @@ export function Overview() {
     return (
       <div className="overflow-hidden rounded-xl border bg-card shadow-sm">
         <div className="divide-y divide-border">
-          {mine.map((t) => {
+          {mine.slice(0, PREVIEW).map((t) => {
             const status = statusById.get(t.statusId ?? "")
             return (
               <div key={t.id} className="flex items-center gap-2.5 px-4 py-3">
@@ -123,14 +136,37 @@ export function Overview() {
 
   return (
     <div className="mx-auto flex min-h-[80vh] w-full max-w-2xl flex-col justify-center gap-8">
-      <h1 className="text-6xl leading-tight font-bold tracking-tight text-balance text-foreground">
+      <h1 className="text-6xl leading-tight font-bold tracking-tight text-balance wrap-anywhere text-foreground">
         {welcome}
       </h1>
+      <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
+        {metrics.map((m) => (
+          <div key={m.label} className="rounded-xl border bg-card px-4 py-3 shadow-sm">
+            <div className="text-xs text-muted-foreground">{m.label}</div>
+            <div
+              className={`mt-1 text-2xl font-semibold tabular-nums ${m.alarm && m.value > 0 ? "text-destructive" : "text-foreground"}`}
+            >
+              {m.value}
+            </div>
+          </div>
+        ))}
+      </div>
       <section className="space-y-3">
-        <h2 className="flex items-center gap-1.5 text-sm font-medium text-muted-foreground">
-          <ListTodo size={15} />
-          My tasks
-        </h2>
+        <div className="flex items-center justify-between">
+          <h2 className="flex items-center gap-1.5 text-sm font-medium text-muted-foreground">
+            <ListTodo size={15} />
+            Up next
+          </h2>
+          {mine.length > PREVIEW && (
+            <Link
+              to="/tasks"
+              className="flex items-center gap-1 text-sm text-muted-foreground hover:text-foreground"
+            >
+              View all {mine.length}
+              <ArrowRight size={14} />
+            </Link>
+          )}
+        </div>
         {body()}
       </section>
     </div>
