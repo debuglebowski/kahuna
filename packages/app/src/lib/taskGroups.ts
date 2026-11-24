@@ -220,3 +220,10 @@ export function groupTasks(
   ]
   return groups.filter((g) => g.tasks.length > 0)
 }
+
+/** "May 27", with the year only when it isn't the current one (Linear-style). */
+export const shortDate = (iso: string): string => {
+  const d = parseDateValue(iso)
+  if (!d) return ""
+  return format(d, d.getFullYear() === new Date().getFullYear() ? "MMM d" : "MMM d, yyyy")
+}

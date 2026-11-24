@@ -30,6 +30,8 @@ const NO_TASK = "__none"
  * discard confirm (the ViewEditor pattern); the quick inline controls on the
  * rows stay the fast path. Saving chains the discrete RPCs (update / status /
  * assign / snooze / block), threading the bumped version through.
+ * `task: null` = create mode: one createTask with the draft, then snooze /
+ * block (which createTask doesn't take) on the returned version.
  */
 export function TaskModal({
   task,
@@ -41,7 +43,7 @@ export function TaskModal({
   onClose,
   onSaved,
 }: {
-  task: Task
+  task: Task | null
   statuses: ReadonlyArray<TaskStatus>
   priorities: ReadonlyArray<TaskPriority>
   labels: ReadonlyArray<Label>
@@ -50,19 +52,22 @@ export function TaskModal({
   onClose: () => void
   onSaved: () => void
 }) {
-  const [title, setTitle] = useState(task.title)
+  const creating = task === null
+  const [title, setTitle] = useState(task?.title ?? "")
   const [description, setDescription] = useState<RichTextValue | null>(
-    task.description as RichTextValue | null,
+    (task?.description ?? null) as RichTextValue | null,
   )
-  const [statusId, setStatusId] = useState(task.statusId)
-  const [priorityId, setPriorityId] = useState(task.priorityId)
-  const [assignee, setAssignee] = useState(task.assignee)
-  const [dueAt, setDueAt] = useState(task.dueAt)
-  const [labelIds, setLabelIds] = useState<ReadonlyArray<string>>(task.labelIds)
-  const [snoozedUntil, setSnoozedUntil] = useState(task.snoozedUntil)
-  const [blockedOn, setBlockedOn] = useState(task.blockedAt !== null)
-  const [blockedReason, setBlockedReason] = useState(task.blockedReason ?? "")
-  const [blockedByTaskId, setBlockedByTaskId] = useState(task.blockedByTaskId)
+  const [statusId, setStatusId] = useState<string | null>(
+    task ? task.statusId : (statuses.find((s) => s.isDefault && !s.archivedAt)?.id ?? null),
+  )
+  const [priorityId, setPriorityId] = useState(task?.priorityId ?? null)
+  const [assignee, setAssignee] = useState(task?.assignee ?? null)
+  const [dueAt, setDueAt] = useState(task?.dueAt ?? null)
+  const [labelIds, setLabelIds] = useState<ReadonlyArray<string>>(task?.labelIds ?? [])
+  const [snoozedUntil, setSnoozedUntil] = useState(task?.snoozedUntil ?? null)
+  const [blockedOn, setBlockedOn] = useState(!!task?.blockedAt)
+  const [blockedReason, setBlockedReason] = useState(task?.blockedReason ?? "")
+  const [blockedByTaskId, setBlockedByTaskId] = useState(task?.blockedByTaskId ?? null)
   const [dirty, setDirty] = useState(false)
   const [confirmingClose, setConfirmingClose] = useState(false)
 
@@ -81,21 +86,42 @@ export function TaskModal({
     queryFn: () => api.listTasks({ limit: 500 }),
     enabled: blockedOn,
   })
-  const blockerOptions = (blockerPick.data ?? []).filter((t) => t.id !== task.id)
+  const blockerOptions = (blockerPick.data ?? []).filter((t) => t.id !== task?.id)
   const blocker = blockerOptions.find((t) => t.id === blockedByTaskId)
 
   const save = useMutation({
     mutationFn: async () => {
-      let version = task.version
-      const bump = (t: Task) => {
-        version = t.version
-      }
-
       // The normalized description: an all-whitespace doc saves as null.
       const desc =
         description && !isRichTextEmpty(description)
           ? (description as unknown as RichTextEnvelope)
           : null
+
+      if (!task) {
+        const created = await api.createTask({
+          subjectId: null,
+          title: title.trim(),
+          description: desc,
+          statusId,
+          priorityId,
+          labelIds,
+          assignee,
+          dueAt,
+        })
+        let v = created.version
+        if (snoozedUntil) v = (await api.snoozeTask(created.id, v, snoozedUntil)).version
+        if (blockedOn)
+          await api.setTaskBlocked(created.id, v, {
+            reason: blockedReason.trim() || null,
+            taskId: blockedByTaskId,
+          })
+        return
+      }
+
+      let version = task.version
+      const bump = (t: Task) => {
+        version = t.version
+      }
       const descChanged =
         JSON.stringify(desc?.doc ?? null) !== JSON.stringify(task.description?.doc ?? null)
       const labelsChanged =
@@ -146,7 +172,9 @@ export function TaskModal({
         className="flex max-h-[85vh] flex-col gap-0 p-0 sm:max-w-2xl"
       >
         <header className="flex shrink-0 items-center justify-between gap-3 border-b px-5 py-3">
-          <DialogTitle className="truncate text-base">{title.trim() || "Edit task"}</DialogTitle>
+          <DialogTitle className="truncate text-base">
+            {title.trim() || (creating ? "New task" : "Edit task")}
+          </DialogTitle>
           <div className="flex shrink-0 items-center gap-2">
             {save.error && (
               <p className="max-w-md text-xs text-destructive">{(save.error as Error).message}</p>
@@ -156,7 +184,13 @@ export function TaskModal({
             </Button>
             {canMutate && (
               <Button onClick={() => save.mutate()} disabled={save.isPending || !title.trim()}>
-                {save.isPending ? "Saving…" : "Save"}
+                {save.isPending
+                  ? creating
+                    ? "Creating…"
+                    : "Saving…"
+                  : creating
+                    ? "Create task"
+                    : "Save"}
               </Button>
             )}
           </div>
@@ -165,6 +199,7 @@ export function TaskModal({
         <div className="min-h-0 flex-1 space-y-4 overflow-y-auto p-6">
           <Field label="Title">
             <Input
+              autoFocus={creating}
               value={title}
               disabled={!canMutate}
               onChange={(e) => edit(setTitle)(e.target.value)}
@@ -259,7 +294,7 @@ export function TaskModal({
                 onCheckedChange={(c) => edit(setBlockedOn)(c === true)}
               />
               Blocked
-              {task.blockedAt && blockedOn && <Badge tone="red">Blocked</Badge>}
+              {task?.blockedAt && blockedOn && <Badge tone="red">Blocked</Badge>}
             </label>
             {blockedOn && (
               <div className="space-y-3 pl-6">
@@ -304,7 +339,11 @@ export function TaskModal({
       {confirmingClose && (
         <ConfirmDialog
           title="Discard changes?"
-          message="Your edits to this task haven't been saved."
+          message={
+            creating
+              ? "This task hasn't been created yet."
+              : "Your edits to this task haven't been saved."
+          }
           confirmLabel="Discard"
           confirmVariant="danger"
           onConfirm={onClose}

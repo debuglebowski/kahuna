@@ -1,6 +1,5 @@
 import { useLiveQuery } from "@tanstack/react-db"
 import { useMutation, useQuery } from "@tanstack/react-query"
-import { format } from "date-fns"
 import {
   AlignLeft,
   Calendar,
@@ -9,6 +8,7 @@ import {
   ChevronRight,
   CircleUserRound,
   MoreHorizontal,
+  Plus,
   X,
 } from "lucide-react"
 import { useCallback, useMemo, useState } from "react"
@@ -16,18 +16,11 @@ import { Link } from "react-router-dom"
 import { MemberAvatar, memberLabel, type OrgMember } from "@/components/record/AssigneePicker"
 import { isOverdue } from "@/components/record/DueDateControl"
 import { Dot } from "@/components/record/StatusSelect"
-import { TaskComposer } from "@/components/record/TaskList"
 import { PriorityFlag } from "@/components/tasks/PriorityControl"
+import { TaskBoard } from "@/components/tasks/TaskBoard"
 import { TaskModal } from "@/components/tasks/TaskModal"
-import {
-  Badge,
-  ConfirmDialog,
-  Input,
-  LabelChip,
-  Spinner,
-  ToggleChip,
-  Toolbar,
-} from "@/components/ui"
+import { DEFAULT_TASK_DISPLAY, type TaskDisplay, TaskToolbar } from "@/components/tasks/TaskToolbar"
+import { Badge, Button, ConfirmDialog, Input, LabelChip, Spinner } from "@/components/ui"
 import { Checkbox } from "@/components/ui/checkbox"
 import {
   DropdownMenu,
@@ -37,13 +30,6 @@ import {
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu"
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover"
-import {
-  Select,
-  SelectContent,
-  SelectItem,
-  SelectTrigger,
-  SelectValue,
-} from "@/components/ui/select"
 import type { Concept, Label, Task, TaskPriority, TaskStatus, TaskSubjectRef } from "@/lib/api"
 import { api } from "@/lib/api"
 import { useSession } from "@/lib/auth-client"
@@ -55,7 +41,6 @@ import {
   tasksGlobalCollection,
   useRegisterCollection,
 } from "@/lib/collections"
-import { parseDateValue } from "@/lib/dates"
 import { ConceptIcon } from "@/lib/icons"
 import { useMembers } from "@/lib/members"
 import { recordHref } from "@/lib/recordHref"
@@ -64,9 +49,11 @@ import {
   groupTasksBy,
   isSnoozed,
   matchesDue,
+  shortDate,
   type TaskGroup,
   type TaskGroupBy,
 } from "@/lib/taskGroups"
+import { cn } from "@/lib/utils"
 import { useIsAdmin } from "@/pages/settings/SettingsLayout"
 
 /** An assignee scope: "__all" | "__me" | "__none" | a member's userId. */
@@ -82,11 +69,16 @@ const ALL_META: ReadonlyArray<TaskRowMeta> = ["due", "priority", "labels", "assi
  * Zero-style (or by status / priority / flat via `groupBy`). Rows are dense
  * single-liners (Linear-style): status dot, assignee avatar and due date edit
  * inline via menus; rename, archive and delete live behind a hover-revealed
- * overflow menu. The composer at the top creates org-level (record-less)
+ * overflow menu. "Add task" opens the task modal to create org-level (record-less)
  * tasks. Shared by the `/tasks` page and the `tasks` dashboard widget — the
  * props seed the (still runtime-interactive) toolbar state, toggle chrome the
  * widget may not have room for, and pin config-time filters (status / due /
  * concept). `variant: "checklist"` drops all chrome: flat borderless rows.
+ * `fill` (the page) fills its parent's height: header + toolbar stay put and
+ * only the list (or board) scrolls, and the Display menu gains List / Board
+ * (board = one column per status, drag to change status) and full width.
+ * Display state is internal unless the caller controls it (`display` +
+ * `onDisplayChange`) — the page does, to persist it and widen the layout.
  */
 export function TaskDirectory({
   defaultAssignee = "__all",
@@ -99,6 +91,10 @@ export function TaskDirectory({
   statusIds,
   due = "any",
   conceptId,
+  fill = false,
+  title,
+  display: displayProp,
+  onDisplayChange,
 }: {
   defaultAssignee?: AssigneeScope
   showToolbar?: boolean
@@ -112,6 +108,13 @@ export function TaskDirectory({
   due?: "any" | "overdue" | "week"
   /** Only tasks annotating that concept's records (via the subject refs). */
   conceptId?: string | null
+  /** Fill the parent's height; header pinned, body scrolls; enables Board view. */
+  fill?: boolean
+  /** Page heading — renders a header row with "Add task" on the right. */
+  title?: string
+  /** Controlled display options (view / grouping / closed / width). */
+  display?: TaskDisplay
+  onDisplayChange?: (d: TaskDisplay) => void
 }) {
   const { data: session } = useSession()
   const me = session?.user
@@ -164,9 +167,18 @@ export function TaskDirectory({
 
   const [filter, setFilter] = useState("")
   const [assignee, setAssignee] = useState(defaultAssignee)
-  const [showDone, setShowDone] = useState(defaultShowDone)
+  const [localDisplay, setLocalDisplay] = useState<TaskDisplay>({
+    ...DEFAULT_TASK_DISPLAY,
+    groupBy,
+    showClosed: defaultShowDone,
+  })
+  const display = displayProp ?? localDisplay
+  const setDisplay = onDisplayChange ?? setLocalDisplay
+  const showDone = display.showClosed
   const [collapsed, setCollapsed] = useState<ReadonlySet<string>>(new Set())
   const [editing, setEditing] = useState<Task | null>(null)
+  const [creating, setCreating] = useState(false)
+  const view = variant === "checklist" || !fill ? "list" : display.view
 
   const isDone = useCallback(
     (t: Task) => statusById.get(t.statusId ?? "")?.category === "done",
@@ -218,13 +230,13 @@ export function TaskDirectory({
     () =>
       groupTasksBy(
         shown,
-        variant === "checklist" ? "none" : groupBy,
+        variant === "checklist" ? "none" : display.groupBy,
         { isDone, isCancelled },
         new Date(),
         statuses,
         priorities,
       ),
-    [shown, variant, groupBy, isDone, isCancelled, statuses, priorities],
+    [shown, variant, display.groupBy, isDone, isCancelled, statuses, priorities],
   )
 
   // Pickers drop deactivated members (the directory still badges them).
@@ -254,42 +266,58 @@ export function TaskDirectory({
     })
 
   const checklist = variant === "checklist"
+  const addButton = (
+    <Button size="sm" onClick={() => setCreating(true)}>
+      <Plus size={14} />
+      Add task
+    </Button>
+  )
   const meta = new Set(rowMeta)
 
   return (
-    <div className={checklist ? "space-y-1" : "space-y-4"}>
+    <div
+      className={
+        checklist ? "space-y-1" : fill ? "flex h-full min-h-0 flex-col gap-4" : "space-y-4"
+      }
+    >
       {showToolbar && !checklist && (
-        <Toolbar filter={filter} onFilter={setFilter} placeholder="Filter tasks…">
-          <Select value={assignee} onValueChange={setAssignee}>
-            <SelectTrigger className="h-8 w-44">
-              <SelectValue />
-            </SelectTrigger>
-            <SelectContent>
-              <SelectItem value="__all">Everyone</SelectItem>
-              <SelectItem value="__me">Me</SelectItem>
-              <SelectItem value="__none">Unassigned</SelectItem>
-              {pickerMembers.map((m) => (
-                <SelectItem key={m.userId} value={m.userId}>
-                  {memberLabel(m)}
-                </SelectItem>
-              ))}
-            </SelectContent>
-          </Select>
-          <ToggleChip pressed={showDone} onPressedChange={setShowDone}>
-            Closed
-          </ToggleChip>
-        </Toolbar>
+        <TaskToolbar
+          filter={filter}
+          onFilter={setFilter}
+          assignee={assignee}
+          onAssignee={setAssignee}
+          members={pickerMembers}
+          display={display}
+          onDisplay={setDisplay}
+          pageControls={fill}
+          right={showComposer ? addButton : undefined}
+          title={title}
+        />
       )}
 
-      {showComposer && !checklist && (
-        <div className="overflow-hidden rounded-xl border bg-card shadow-sm">
-          <TaskComposer
-            onCreate={(title) => api.createTask({ subjectId: null, title }).then(refetch)}
+      {/* No toolbar to host it — the add button gets its own row. */}
+      {showComposer && !showToolbar && !title && !checklist && (
+        <div className="flex shrink-0 justify-end">{addButton}</div>
+      )}
+
+      {view === "board" ? (
+        <div className="min-h-0 flex-1">
+          <TaskBoard
+            tasks={shown}
+            statuses={statuses}
+            showClosed={showDone}
+            priorityById={priorityById}
+            labelById={labelById}
+            refBySubject={refBySubject}
+            conceptById={conceptById}
+            memberByUserId={memberByUserId}
+            meta={meta}
+            canMutate={canMutate}
+            onEdit={setEditing}
+            onSaved={refetch}
           />
         </div>
-      )}
-
-      {groups.length === 0 ? (
+      ) : groups.length === 0 ? (
         checklist ? (
           <p className="text-sm text-muted-foreground">No tasks.</p>
         ) : (
@@ -297,73 +325,93 @@ export function TaskDirectory({
             <p className="text-sm text-muted-foreground">
               {(tasksQ.data ?? []).length === 0
                 ? showComposer
-                  ? "No tasks yet — add one above, or from any record's Tasks panel."
+                  ? "No tasks yet — use Add task, or add one from any record's Tasks panel."
                   : "No tasks yet — add one from any record's Tasks panel."
                 : "No tasks match the current filters."}
             </p>
           </div>
         )
       ) : (
-        groups.map((g) => (
-          <section key={g.key} className={checklist ? "" : "space-y-2"}>
-            {/* The flat group ("all") carries no header — `none` grouping and
+        <div
+          className={cn(
+            checklist ? "space-y-1" : "space-y-4",
+            fill && "min-h-0 flex-1 overflow-y-auto",
+          )}
+        >
+          {groups.map((g) => (
+            <section key={g.key} className={checklist ? "" : "space-y-2"}>
+              {/* The flat group ("all") carries no header — `none` grouping and
                 the checklist variant render bare rows. */}
-            {g.key !== "all" && (
-              <button
-                type="button"
-                onClick={() => toggleCollapsed(g.key)}
-                className={`flex w-full items-center gap-2 rounded-lg px-3 py-2 text-sm font-medium ${
-                  g.tone === "overdue"
-                    ? "bg-destructive/10 text-destructive"
-                    : "bg-muted/60 text-foreground"
-                }`}
-              >
-                {collapsed.has(g.key) ? <ChevronRight size={14} /> : <ChevronDown size={14} />}
-                {g.title}
-                <span className={g.tone === "overdue" ? "" : "text-muted-foreground"}>
-                  {g.tasks.length}
-                </span>
-              </button>
-            )}
-            {!collapsed.has(g.key) && (
-              <div
-                className={
-                  checklist
-                    ? "divide-y divide-border/40"
-                    : "divide-y divide-border/60 overflow-hidden rounded-xl border bg-card shadow-sm"
-                }
-              >
-                {g.tasks.map((t) => (
-                  <TaskRow
-                    key={t.id}
-                    task={t}
-                    group={g}
-                    status={statusById.get(t.statusId ?? "")}
-                    statuses={statuses}
-                    priority={priorityById.get(t.priorityId ?? "")}
-                    priorities={priorities}
-                    taskLabels={t.labelIds.flatMap((id) => {
-                      const l = labelById.get(id)
-                      return l ? [l] : []
-                    })}
-                    subjectRef={t.subjectId ? refBySubject.get(t.subjectId) : undefined}
-                    concept={
-                      t.subjectId
-                        ? conceptById.get(refBySubject.get(t.subjectId)?.conceptId ?? "")
-                        : undefined
-                    }
-                    assigneeMember={t.assignee ? memberByUserId.get(t.assignee) : undefined}
-                    pickerMembers={pickerMembers}
-                    canMutate={canMutate(t)}
-                    meta={meta}
-                    onSaved={refetch}
-                    onEdit={() => setEditing(t)}
-                  />
-                ))}
-              </div>
-            )}
-          </section>
-        ))
+              {g.key !== "all" && (
+                <button
+                  type="button"
+                  onClick={() => toggleCollapsed(g.key)}
+                  className={`flex w-full items-center gap-2 rounded-lg px-3 py-2 text-sm font-medium ${
+                    g.tone === "overdue"
+                      ? "bg-destructive/10 text-destructive"
+                      : "bg-muted/60 text-foreground"
+                  }`}
+                >
+                  {collapsed.has(g.key) ? <ChevronRight size={14} /> : <ChevronDown size={14} />}
+                  {g.title}
+                  <span className={g.tone === "overdue" ? "" : "text-muted-foreground"}>
+                    {g.tasks.length}
+                  </span>
+                </button>
+              )}
+              {!collapsed.has(g.key) && (
+                <div
+                  className={
+                    checklist
+                      ? "divide-y divide-border/40"
+                      : "divide-y divide-border/60 overflow-hidden rounded-xl border bg-card shadow-sm"
+                  }
+                >
+                  {g.tasks.map((t) => (
+                    <TaskRow
+                      key={t.id}
+                      task={t}
+                      group={g}
+                      status={statusById.get(t.statusId ?? "")}
+                      statuses={statuses}
+                      priority={priorityById.get(t.priorityId ?? "")}
+                      priorities={priorities}
+                      taskLabels={t.labelIds.flatMap((id) => {
+                        const l = labelById.get(id)
+                        return l ? [l] : []
+                      })}
+                      subjectRef={t.subjectId ? refBySubject.get(t.subjectId) : undefined}
+                      concept={
+                        t.subjectId
+                          ? conceptById.get(refBySubject.get(t.subjectId)?.conceptId ?? "")
+                          : undefined
+                      }
+                      assigneeMember={t.assignee ? memberByUserId.get(t.assignee) : undefined}
+                      pickerMembers={pickerMembers}
+                      canMutate={canMutate(t)}
+                      meta={meta}
+                      onSaved={refetch}
+                      onEdit={() => setEditing(t)}
+                    />
+                  ))}
+                </div>
+              )}
+            </section>
+          ))}
+        </div>
+      )}
+
+      {creating && (
+        <TaskModal
+          task={null}
+          statuses={statuses}
+          priorities={priorities}
+          labels={labels}
+          members={pickerMembers}
+          canMutate
+          onClose={() => setCreating(false)}
+          onSaved={refetch}
+        />
       )}
 
       {editing && (
@@ -381,13 +429,6 @@ export function TaskDirectory({
       )}
     </div>
   )
-}
-
-/** "May 27", with the year only when it isn't the current one (Linear-style). */
-const shortDate = (iso: string): string => {
-  const d = parseDateValue(iso)
-  if (!d) return ""
-  return format(d, d.getFullYear() === new Date().getFullYear() ? "MMM d" : "MMM d, yyyy")
 }
 
 /**
