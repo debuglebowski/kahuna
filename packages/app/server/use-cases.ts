@@ -74,9 +74,17 @@ import {
 // shared condition evaluator); this is the only import of it from a use-case, and
 // it does not import back — no cycle.
 import { dryRun } from "./automations"
+import {
+  queuePush,
+  syncedFieldLocks,
+  type TwoWayTarget,
+  twoWayTargetFor,
+} from "./integrations/twoWay"
 
 /** All use-cases return engine effects (R = OrgContext | EngineServices) for runScoped. */
 type UC<A, E = unknown> = Effect.Effect<A, E, OrgContext | EngineServices>
+/** A use-case that may open its own transaction. */
+type TxUC<A> = Effect.Effect<A, unknown, OrgContext | EngineServices | PgClient.PgClient>
 
 // ── managed-concept guard ─────────────────────────────────────────────────────
 // A connector-managed concept's schema + record versions are owned by an integration
@@ -135,35 +143,99 @@ const ensureUnmanagedField = (fieldId: string): UC<void> =>
 // fields stay read-only. Unmanaged concepts pass freely (no field is managed); a
 // missing/archived record version skips the guard (the real mutation surfaces the
 // proper RecordVersionNotFound). Keyed by field id; non-field keys (e.g. __labels) pass.
-const ensureWritablePatch = (recordVersionId: string, keys: ReadonlyArray<string>): UC<void> =>
-  Effect.flatMap(RecordService, (i) => i.get(recordVersionId)).pipe(
-    Effect.flatMap((inst) =>
-      Effect.flatMap(ConceptService, (c) => c.getById(inst.conceptId)).pipe(
-        Effect.flatMap((concept) =>
-          !concept.managedBy
-            ? Effect.void
-            : Effect.flatMap(FieldService, (f) =>
-                f.listFields(concept.id, { includeArchived: true }),
-              ).pipe(
-                Effect.flatMap((fields) => {
-                  const managed = new Set(fields.filter((fd) => fd.managedBy).map((fd) => fd.id))
-                  return keys.some((k) => managed.has(k))
-                    ? Effect.fail(
-                        new ManagedConceptReadonly({
-                          concept: concept.name,
-                          managedBy: concept.managedBy as string,
-                        }),
-                      )
-                    : Effect.void
-                }),
-              ),
-        ),
-      ),
-    ),
+//
+// TWO-WAY: when the record is synced by a binding in mode "two_way", that
+// connector's WRITABLE fields are editable too. The guard then returns the sync
+// target, and the caller saves the edit and queues its push in one transaction.
+const ensureWritablePatch = (
+  recordVersionId: string,
+  keys: ReadonlyArray<string>,
+): TxUC<TwoWayTarget | null> =>
+  Effect.gen(function* () {
+    const inst = yield* Effect.flatMap(RecordService, (i) => i.get(recordVersionId))
+    const concept = yield* Effect.flatMap(ConceptService, (c) => c.getById(inst.conceptId))
+    const { orgId } = yield* OrgContext
+    // Locked = the connector's own fields (its concept), plus whatever this
+    // record's live links sync (a member concept mapped onto by a connector).
+    const locks = yield* syncedFieldLocks(orgId, inst.recordId)
+    const managed = new Set(locks?.fieldIds ?? [])
+    if (concept.managedBy) {
+      const fields = yield* Effect.flatMap(FieldService, (f) =>
+        f.listFields(concept.id, { includeArchived: true }),
+      )
+      for (const fd of fields) if (fd.managedBy) managed.add(fd.id)
+    }
+    const touched = keys.filter((k) => managed.has(k))
+    if (touched.length === 0) return null
+    const target = yield* twoWayTargetFor(orgId, concept.id, inst.recordId)
+    if (target && touched.every((k) => target.writable.has(k))) return target
+    return yield* Effect.fail(
+      new ManagedConceptReadonly({
+        concept: concept.name,
+        managedBy: concept.managedBy ?? locks?.connector ?? "integration",
+      }),
+    )
+  }).pipe(
     Effect.catch((e) =>
-      (e as { _tag?: string })?._tag === "RecordVersionNotFound" ? Effect.void : Effect.fail(e),
+      (e as { _tag?: string })?._tag === "RecordVersionNotFound"
+        ? Effect.succeed(null)
+        : Effect.fail(e),
     ),
   )
+
+/**
+ * Run a record write; when it lands on a two-way synced record, queue the push of
+ * its writable fields in the SAME transaction (an edit made while the provider is
+ * down is saved and pushed later — never lost, never half-done).
+ */
+const withPush = (
+  target: TwoWayTarget | null,
+  keys: ReadonlyArray<string>,
+  write: TxUC<RecordVersion>,
+): TxUC<RecordVersion> =>
+  target === null
+    ? write
+    : Effect.flatMap(PgClient.PgClient, (sql) =>
+        sql.withTransaction(
+          Effect.gen(function* () {
+            const written = yield* write
+            const values: Record<string, unknown> = {}
+            for (const k of keys) if (target.writable.has(k)) values[k] = written.state[k] ?? null
+            yield* queuePush(target, written.recordId, values)
+            return written
+          }),
+        ),
+      )
+
+// A record CREATE in a managed concept: refused, unless the concept is synced
+// two-way by exactly one binding that can create remotely — then the record is
+// made here and created upstream by the push (it has no remote id until then).
+// Values may only touch writable or user-added fields.
+const ensureCreatable = (
+  conceptId: string,
+  keys: ReadonlyArray<string>,
+): TxUC<TwoWayTarget | null> =>
+  Effect.gen(function* () {
+    const concept = yield* Effect.flatMap(ConceptService, (c) => c.getById(conceptId))
+    // A member's own concept: creating is always theirs to do; with a two-way
+    // binding that can create remotely, the new record is pushed upstream too.
+    if (!concept.managedBy) {
+      const { orgId } = yield* OrgContext
+      return yield* twoWayTargetFor(orgId, concept.id, null)
+    }
+    const readonly = new ManagedConceptReadonly({
+      concept: concept.name,
+      managedBy: concept.managedBy,
+    })
+    const { orgId } = yield* OrgContext
+    const target = yield* twoWayTargetFor(orgId, concept.id, null)
+    if (!target) return yield* Effect.fail(readonly)
+    const fields = yield* Effect.flatMap(FieldService, (f) => f.listFields(concept.id))
+    const managed = new Set(fields.filter((fd) => fd.managedBy).map((fd) => fd.id))
+    if (keys.some((k) => managed.has(k) && !target.writable.has(k)))
+      return yield* Effect.fail(readonly)
+    return target
+  })
 
 // ── reads ───────────────────────────────────────────────────────────────────
 
@@ -1038,10 +1110,15 @@ export const createRecord = (
   conceptId: string,
   fields: Record<string, unknown>,
   files?: Readonly<Record<string, ReadonlyArray<string>>>,
-): UC<RecordVersion> =>
+): TxUC<RecordVersion> =>
   Effect.gen(function* () {
-    yield* ensureUnmanagedConcept(conceptId)
-    const created = yield* (yield* RecordService).create({ conceptId, fields, files })
+    const target = yield* ensureCreatable(conceptId, Object.keys(fields))
+    const create = Effect.flatMap(RecordService, (r) => r.create({ conceptId, fields, files }))
+    const created = target
+      ? yield* Effect.flatMap(PgClient.PgClient, (sql) =>
+          sql.withTransaction(Effect.tap(create, (rv) => queuePush(target, rv.recordId, null))),
+        )
+      : yield* create
     if (!files || Object.keys(files).length === 0) return created
     // Hand back the claimed files as the property values, like a read would.
     const defs = yield* (yield* FieldService).listFields(conceptId)
@@ -1053,9 +1130,11 @@ export const updateRecord = (
   id: string,
   expectedVersion: number,
   patch: Record<string, unknown>,
-): UC<RecordVersion> =>
-  ensureWritablePatch(id, Object.keys(patch)).pipe(
-    Effect.andThen(
+): TxUC<RecordVersion> =>
+  Effect.flatMap(ensureWritablePatch(id, Object.keys(patch)), (target) =>
+    withPush(
+      target,
+      Object.keys(patch),
       Effect.flatMap(RecordService, (i) =>
         i.update({ recordVersionId: id, expectedVersion, patch }),
       ),
@@ -1067,9 +1146,11 @@ export const transitionRecord = (
   expectedVersion: number,
   field: string,
   to: string,
-): UC<RecordVersion> =>
-  ensureWritablePatch(id, [field]).pipe(
-    Effect.andThen(
+): TxUC<RecordVersion> =>
+  Effect.flatMap(ensureWritablePatch(id, [field]), (target) =>
+    withPush(
+      target,
+      [field],
       Effect.flatMap(RecordService, (i) =>
         i.transition({ recordVersionId: id, expectedVersion, field, to }),
       ),
@@ -1110,8 +1191,6 @@ export const listVersions = (recordId: string): UC<ReadonlyArray<RecordVersion>>
 
 export const newVersion = (recordId: string): UC<RecordVersion> =>
   Effect.flatMap(RecordService, (i) => i.newVersion({ recordId }))
-
-type TxUC<A> = Effect.Effect<A, unknown, OrgContext | EngineServices | PgClient.PgClient>
 
 /** Release text as sent on publish / info edits. */
 type ReleaseInput = {

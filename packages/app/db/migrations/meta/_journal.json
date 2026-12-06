@@ -232,6 +232,90 @@
       "when": 1793993110468,
       "tag": "0032_file_versions",
       "breakpoints": true
+    },
+    {
+      "idx": 33,
+      "version": "7",
+      "when": 1796544128402,
+      "tag": "0033_jobs_queue",
+      "breakpoints": true
+    },
+    {
+      "idx": 34,
+      "version": "7",
+      "when": 1796544131421,
+      "tag": "0034_drop_blob_deletions",
+      "breakpoints": true
+    },
+    {
+      "idx": 35,
+      "version": "7",
+      "when": 1796544714019,
+      "tag": "0035_integration_substrate",
+      "breakpoints": true
+    },
+    {
+      "idx": 36,
+      "version": "7",
+      "when": 1796544995361,
+      "tag": "0036_linear_onto_connector",
+      "breakpoints": true
+    },
+    {
+      "idx": 37,
+      "version": "7",
+      "when": 1796545501663,
+      "tag": "0037_google_calendar_onto_connector",
+      "breakpoints": true
+    },
+    {
+      "idx": 38,
+      "version": "7",
+      "when": 1796545947269,
+      "tag": "0038_two_way_sync",
+      "breakpoints": true
+    },
+    {
+      "idx": 39,
+      "version": "7",
+      "when": 1796550851847,
+      "tag": "0039_zero_connector",
+      "breakpoints": true
+    },
+    {
+      "idx": 40,
+      "version": "7",
+      "when": 1796552279732,
+      "tag": "0040_binding_match_key",
+      "breakpoints": true
+    },
+    {
+      "idx": 41,
+      "version": "7",
+      "when": 1796556748032,
+      "tag": "0041_records_scope",
+      "breakpoints": true
+    },
+    {
+      "idx": 42,
+      "version": "7",
+      "when": 1796575020046,
+      "tag": "0042_binding_enabled",
+      "breakpoints": true
+    },
+    {
+      "idx": 43,
+      "version": "7",
+      "when": 1796577593427,
+      "tag": "0043_drop_linear_sync_toggle",
+      "breakpoints": true
+    },
+    {
+      "idx": 44,
+      "version": "7",
+      "when": 1796578706456,
+      "tag": "0044_drop_google_sync_toggle",
+      "breakpoints": true
     }
   ]
 }

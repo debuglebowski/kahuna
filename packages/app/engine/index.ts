@@ -90,7 +90,12 @@ export {
   nextRunAfter,
   RATE_CAP_PER_MIN,
 } from "./services/AutomationService"
-export { drainBlobDeletions } from "./services/attachmentSql"
+export {
+  BLOB_DELETE_JOB,
+  BLOB_DELETE_MAX_ATTEMPTS,
+  blobDeleteDedupeKey,
+  blobDeleteHandler,
+} from "./services/attachmentSql"
 export { ComputedFields } from "./services/ComputedFields"
 export { ConceptService } from "./services/ConceptService"
 export { DashboardService } from "./services/DashboardService"
@@ -107,6 +112,24 @@ export {
   GraphLayoutService,
   type GraphStyleDoc,
 } from "./services/GraphLayoutService"
+export {
+  backoffMs,
+  claimJobs,
+  completeJob,
+  type EnqueueJob,
+  enqueueJob,
+  failJob,
+  type Job,
+  JobFatal,
+  type JobHandler,
+  JobRetry,
+  type JobStatus,
+  type ListJobsFilter,
+  listJobs,
+  type RunJobsResult,
+  requeueJob,
+  runJobsOnce,
+} from "./services/jobs"
 export { LabelService } from "./services/LabelService"
 export { MemberService } from "./services/MemberService"
 export { type Backlink, MentionService } from "./services/MentionService"

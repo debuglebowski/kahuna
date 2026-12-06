@@ -1,6 +1,7 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
-import { ChevronDown, Info, PlugZap, RefreshCw, ShieldCheck, Unplug } from "lucide-react"
+import { ChevronDown, Info, PlugZap, RefreshCw, Settings2, ShieldCheck, Unplug } from "lucide-react"
 import { type ReactNode, useState } from "react"
+import { Navigate, useNavigate, useParams } from "react-router-dom"
 import { Checkbox } from "@/components/ui/checkbox"
 import { Label } from "@/components/ui/label"
 import {
@@ -16,6 +17,7 @@ import {
   type CapabilityIntegration,
   type IntegrationSettings,
   type PosthogRegion,
+  ZeroWorkspaceChoice,
 } from "../../lib/api"
 import {
   ApolloLogo,
@@ -24,9 +26,11 @@ import {
   LinearLogo,
   PosthogLogo,
   SlackLogo,
+  ZeroLogo,
 } from "./integrationLogos"
 import { Feedback } from "./parts"
 import { useIsAdmin } from "./SettingsLayout"
+import { SyncPanel } from "./SyncPanel"
 
 /**
  * An OAuth connect URL carrying a `returnTo`. Absolute origin so the post-OAuth
@@ -35,7 +39,7 @@ import { useIsAdmin } from "./SettingsLayout"
  */
 const connectUrl = (path: string) => {
   const u = new URL(path, window.location.origin)
-  u.searchParams.set("returnTo", `${window.location.origin}/settings/integrations`)
+  u.searchParams.set("returnTo", `${window.location.origin}${window.location.pathname}`)
   return u.pathname + u.search
 }
 
@@ -128,11 +132,20 @@ function ConnectFormFooter({
   pending: boolean
   disabled: boolean
 }) {
+  // The connect form is the integration page's whole point while disconnected.
+  const navigate = useNavigate()
   return (
     <div className="flex items-center gap-3">
       <Feedback error={error} />
       <div className="ml-auto flex items-center gap-2">
-        <Button type="button" variant="outline" onClick={onCancel}>
+        <Button
+          type="button"
+          variant="outline"
+          onClick={() => {
+            onCancel()
+            navigate("/settings/integrations")
+          }}
+        >
           Cancel
         </Button>
         <Button type="submit" disabled={pending || disabled}>
@@ -187,6 +200,33 @@ function DataImportInfo({ name, children }: { name: string; children: ReactNode 
 /** Per-integration copy: the scopes/setup the user must grant (permissions) and
  *  the data the connector imports/stores (dataImported). Referenced by each card. */
 const INTEGRATION_INFO = {
+  zero: {
+    name: "Zero",
+    permissions: (
+      <p>
+        Create an <strong>API key</strong> in Zero → Workspace settings → API keys. A key acts as
+        the person who created it, with their access to the workspace.
+      </p>
+    ),
+    dataImported: (
+      <ul className="list-disc space-y-1.5 pl-4">
+        <li>
+          <strong>Companies</strong> — name, domain, LinkedIn, description.
+        </li>
+        <li>
+          <strong>Contacts</strong> — name, email, job title, phone, LinkedIn, company.
+        </li>
+        <li>
+          <strong>Deals</strong> — name, stage, value, confidence, close date, company.
+        </li>
+        <li>
+          Two-way (optional, per object under Synced objects): edits made here are written back to
+          Zero.
+        </li>
+        <li>Your API key (stored encrypted).</li>
+      </ul>
+    ),
+  },
   google: {
     name: "Google",
     permissions: (
@@ -304,20 +344,176 @@ const INTEGRATION_INFO = {
   },
 } satisfies Record<string, { name: string; permissions: ReactNode; dataImported: ReactNode }>
 
+type StatusLike = { readonly connected: boolean; readonly configured?: boolean }
+
 /**
- * The integrations page: one card per connector, each owning its own query and
- * failing in isolation. Google used to live inline here, which meant a failed
- * `googleStatus` early-returned and took all six cards down with it.
+ * Every integration, in page order. The list page shows one row each; the
+ * integration's own page (`/settings/integrations/:id`) holds its card (connect,
+ * settings, permissions) and — for connectors that sync objects — the per-object
+ * setup. `sync` says which sync connector ids belong to it (bindings carry those).
  */
+const INTEGRATIONS: ReadonlyArray<{
+  readonly id: string
+  readonly name: string
+  readonly logo: () => ReactNode
+  readonly summary: string
+  readonly status: () => Promise<StatusLike>
+  readonly Card: () => ReactNode
+  readonly sync?: (connector: string) => boolean
+}> = [
+  {
+    id: "google",
+    name: "Google",
+    logo: GoogleLogo,
+    summary: "Calendar events, per member.",
+    status: api.getGoogleStatus,
+    Card: GoogleCard,
+    sync: (c) => c.startsWith("google."),
+  },
+  {
+    id: "posthog",
+    name: "PostHog",
+    logo: PosthogLogo,
+    summary: "People, events and product analytics.",
+    status: api.getPosthogStatus,
+    Card: PosthogCard,
+  },
+  {
+    id: "linear",
+    name: "Linear",
+    logo: LinearLogo,
+    summary: "Issues, optionally two-way.",
+    status: api.getLinearStatus,
+    Card: LinearCard,
+    sync: (c) => c === "linear",
+  },
+  {
+    id: "zero",
+    name: "Zero",
+    logo: ZeroLogo,
+    summary: "CRM companies, contacts and deals, optionally two-way.",
+    status: api.getZeroStatus,
+    Card: ZeroCard,
+    sync: (c) => c === "zero",
+  },
+  {
+    id: "slack",
+    name: "Slack",
+    logo: SlackLogo,
+    summary: "Notifications and slash commands.",
+    status: api.getSlackStatus,
+    Card: SlackCard,
+  },
+  {
+    id: "apollo",
+    name: "Apollo",
+    logo: ApolloLogo,
+    summary: "Enrich people and companies.",
+    status: api.getApolloStatus,
+    Card: ApolloCard,
+  },
+  {
+    id: "clay",
+    name: "Clay",
+    logo: ClayLogo,
+    summary: "Enrich records through a Clay table.",
+    status: api.getClayStatus,
+    Card: ClayCard,
+  },
+]
+
+const statusQuery = (i: (typeof INTEGRATIONS)[number]) => ({
+  queryKey: [`${i.id}Status`],
+  queryFn: i.status,
+})
+
+/** The integrations list: one row per connector, each failing in isolation. */
 export function Integrations() {
   return (
-    <div className="space-y-5">
-      <GoogleCard />
-      <PosthogCard />
-      <LinearCard />
-      <SlackCard />
-      <ApolloCard />
-      <ClayCard />
+    <Card>
+      <div className="divide-y">
+        {INTEGRATIONS.map((i) => (
+          <IntegrationRow key={i.id} integration={i} />
+        ))}
+      </div>
+    </Card>
+  )
+}
+
+function IntegrationRow({ integration: i }: { integration: (typeof INTEGRATIONS)[number] }) {
+  const navigate = useNavigate()
+  const status = useQuery(statusQuery(i))
+  const configured = status.data ? status.data.configured !== false : true
+  const connected = Boolean(status.data?.connected)
+  const Logo = i.logo
+  return (
+    <div className={`flex items-center gap-3 px-6 py-4 ${configured ? "" : "opacity-60"}`}>
+      <Logo />
+      <div className="min-w-0 flex-1">
+        <div className="flex items-center gap-2 text-sm font-medium text-foreground">
+          {i.name}
+          {status.data &&
+            (configured ? (
+              <Badge tone={connected ? "green" : "gray"}>
+                {connected ? "Connected" : "Not connected"}
+              </Badge>
+            ) : (
+              <Badge tone="gray">Disabled</Badge>
+            ))}
+        </div>
+        <div className="truncate text-sm text-muted-foreground">
+          {status.error ? status.error.message : i.summary}
+        </div>
+      </div>
+      {configured && (
+        <Button
+          variant={connected ? "outline" : "default"}
+          onClick={() => navigate(`/settings/integrations/${i.id}`)}
+        >
+          {connected ? (
+            <>
+              <Settings2 size={15} />
+              Edit
+            </>
+          ) : (
+            <>
+              <PlugZap size={15} />
+              Connect
+            </>
+          )}
+        </Button>
+      )}
+    </div>
+  )
+}
+
+/** One integration's page: its connection card, then what it syncs. */
+export function IntegrationPage() {
+  const { id } = useParams()
+  const integration = INTEGRATIONS.find((i) => i.id === id)
+  if (!integration) return <Navigate to="/settings/integrations" replace />
+  return <IntegrationDetail key={integration.id} integration={integration} />
+}
+
+function IntegrationDetail({ integration }: { integration: (typeof INTEGRATIONS)[number] }) {
+  const navigate = useNavigate()
+  const status = useQuery(statusQuery(integration))
+  const { Card: IntegrationBody, sync } = integration
+  return (
+    <div className="space-y-5 pb-16">
+      <div className="flex items-center gap-1.5 text-base font-medium text-foreground">
+        <button
+          type="button"
+          onClick={() => navigate("/settings/integrations")}
+          className="text-muted-foreground hover:text-foreground"
+        >
+          Integrations
+        </button>
+        <span className="text-muted-foreground/50">/</span>
+        <span>{integration.name}</span>
+      </div>
+      <IntegrationBody />
+      {sync && status.data?.connected && <SyncPanel connector={sync} />}
     </div>
   )
 }
@@ -327,10 +523,6 @@ function GoogleCard() {
   const status = useQuery({ queryKey: ["googleStatus"], queryFn: api.getGoogleStatus })
   const disconnect = useMutation({
     mutationFn: api.disconnectGoogle,
-    onSuccess: () => qc.invalidateQueries({ queryKey: ["googleStatus"] }),
-  })
-  const sync = useMutation({
-    mutationFn: api.syncGoogle,
     onSuccess: () => qc.invalidateQueries({ queryKey: ["googleStatus"] }),
   })
 
@@ -351,13 +543,6 @@ function GoogleCard() {
           rows={[
             {
               kind: "boolean",
-              key: "googleSyncEnabled",
-              label: "Sync Calendar",
-              description:
-                "Applies to every member's Google connection in this organization — the connection is per person, this switch is not. Off also stops inbound push notifications and the Sync button.",
-            },
-            {
-              kind: "boolean",
               key: "googleWatchEnabled",
               label: "Keep push subscriptions alive",
               description:
@@ -372,8 +557,6 @@ function GoogleCard() {
       action={
         connected ? (
           <ConnectedActions
-            onSync={() => sync.mutate()}
-            syncing={sync.isPending}
             onDisconnect={() => disconnect.mutate()}
             disconnecting={disconnect.isPending}
           />
@@ -390,16 +573,7 @@ function GoogleCard() {
     >
       {connected ? (
         <div className="space-y-4 p-6">
-          {(data.email || data.lastSyncAt) && (
-            <div className="flex flex-wrap items-center gap-2">
-              {data.email && <span className="text-sm text-muted-foreground">{data.email}</span>}
-              {data.lastSyncAt && (
-                <span className="text-sm text-muted-foreground">
-                  Synced {new Date(data.lastSyncAt).toLocaleString()}
-                </span>
-              )}
-            </div>
-          )}
+          {data.email && <div className="text-sm text-muted-foreground">{data.email}</div>}
           <div className="grid gap-2 text-sm text-muted-foreground sm:grid-cols-2">
             <div>
               Calendar watch:{" "}
@@ -409,7 +583,7 @@ function GoogleCard() {
             </div>
           </div>
           {data.lastError && <p className="text-sm text-destructive">{data.lastError}</p>}
-          <Feedback error={disconnect.error ?? sync.error} />
+          <Feedback error={disconnect.error} />
         </div>
       ) : (
         <div className="p-6">
@@ -709,7 +883,7 @@ function PosthogCard() {
   const [region, setRegion] = useState<PosthogRegion>("us")
   const [host, setHost] = useState("")
   const [projectId, setProjectId] = useState("")
-  const [connecting, setConnecting] = useState(false)
+  const [connecting, setConnecting] = useState(true)
 
   const connect = useMutation({
     mutationFn: () =>
@@ -898,7 +1072,7 @@ function LinearCard() {
   const detail = INTEGRATION_INFO.linear
   const [apiKey, setApiKey] = useState("")
   const [webhookSecret, setWebhookSecret] = useState("")
-  const [connecting, setConnecting] = useState(false)
+  const [connecting, setConnecting] = useState(true)
 
   const connect = useMutation({
     mutationFn: () =>
@@ -917,10 +1091,6 @@ function LinearCard() {
     mutationFn: api.disconnectLinear,
     onSuccess: () => qc.invalidateQueries({ queryKey: ["linearStatus"] }),
   })
-  const sync = useMutation({
-    mutationFn: api.syncLinear,
-    onSuccess: () => qc.invalidateQueries({ queryKey: ["linearStatus"] }),
-  })
 
   if (status.isPending) return <Spinner />
   if (status.error) return <p className="text-sm text-destructive">{status.error.message}</p>
@@ -932,26 +1102,11 @@ function LinearCard() {
     <IntegrationCard
       name="Linear"
       icon={<LinearLogo />}
-      settings={
-        <IntegrationSettingsPanel
-          rows={[
-            {
-              kind: "boolean",
-              key: "linearSyncEnabled",
-              label: "Mirror issues",
-              description:
-                "Off also makes inbound webhooks a no-op (still acknowledged and still signature-checked) and disables the Sync button.",
-            },
-          ]}
-        />
-      }
       configured
       connected={connected}
       action={
         connected ? (
           <ConnectedActions
-            onSync={() => sync.mutate()}
-            syncing={sync.isPending}
             onDisconnect={() => disconnect.mutate()}
             disconnecting={disconnect.isPending}
             canManage={admin}
@@ -970,7 +1125,6 @@ function LinearCard() {
         <div className="space-y-3 p-6 text-sm text-muted-foreground">
           <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
             {data.viewerName && <span className="text-foreground">{data.viewerName}</span>}
-            {data.lastSyncAt && <span>· Synced {new Date(data.lastSyncAt).toLocaleString()}</span>}
           </div>
           {data.webhookUrl && (
             <div className="space-y-1 break-all">
@@ -996,7 +1150,7 @@ function LinearCard() {
             </div>
           )}
           {data.lastError && <p className="text-destructive">{data.lastError}</p>}
-          <Feedback error={disconnect.error ?? sync.error} />
+          <Feedback error={disconnect.error} />
         </div>
       ) : !connecting ? null : (
         <form
@@ -1036,6 +1190,129 @@ function LinearCard() {
             onCancel={() => setConnecting(false)}
             pending={connect.isPending}
             disabled={!apiKey.trim()}
+          />
+        </form>
+      )}
+    </IntegrationCard>
+  )
+}
+
+function ZeroCard() {
+  const qc = useQueryClient()
+  const { admin } = useIsAdmin()
+  const status = useQuery({ queryKey: ["zeroStatus"], queryFn: api.getZeroStatus })
+  const detail = INTEGRATION_INFO.zero
+  const [apiKey, setApiKey] = useState("")
+  const [workspaceId, setWorkspaceId] = useState("")
+  const [workspaces, setWorkspaces] = useState<ReadonlyArray<{ id: string; name: string }>>([])
+  const [connecting, setConnecting] = useState(true)
+  const refresh = () => {
+    qc.invalidateQueries({ queryKey: ["zeroStatus"] })
+    qc.invalidateQueries({ queryKey: ["sync"] })
+  }
+
+  const connect = useMutation({
+    mutationFn: () =>
+      api.connectZero({ apiKey: apiKey.trim(), workspaceId: workspaceId || undefined }),
+    onSuccess: () => {
+      setApiKey("")
+      setWorkspaceId("")
+      setWorkspaces([])
+      setConnecting(false)
+      refresh()
+    },
+    onError: (e) => {
+      if (e instanceof ZeroWorkspaceChoice) setWorkspaces(e.workspaces)
+    },
+  })
+  const disconnect = useMutation({ mutationFn: api.disconnectZero, onSuccess: refresh })
+
+  if (status.isPending) return <Spinner />
+  if (status.error) return <p className="text-sm text-destructive">{status.error.message}</p>
+
+  const data = status.data
+  const connected = data.connected
+  const choosing = workspaces.length > 0
+
+  return (
+    <IntegrationCard
+      name="Zero"
+      icon={<ZeroLogo />}
+      configured
+      connected={connected}
+      action={
+        connected ? (
+          <ConnectedActions
+            onDisconnect={() => disconnect.mutate()}
+            disconnecting={disconnect.isPending}
+            canManage={admin}
+          />
+        ) : connecting ? undefined : (
+          <ConnectAction
+            name={detail.name}
+            dataImported={detail.dataImported}
+            onConnect={() => setConnecting(true)}
+            canManage={admin}
+          />
+        )
+      }
+    >
+      {connected ? (
+        <div className="space-y-3 p-6 text-sm text-muted-foreground">
+          <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
+            {data.workspaceName && <span className="text-foreground">{data.workspaceName}</span>}
+          </div>
+          {data.lastError && <p className="text-destructive">{data.lastError}</p>}
+          <Feedback error={disconnect.error} />
+        </div>
+      ) : !connecting ? null : (
+        <form
+          className="space-y-4 p-6"
+          onSubmit={(e) => {
+            e.preventDefault()
+            connect.mutate()
+          }}
+        >
+          <RequiredPermissions>{detail.permissions}</RequiredPermissions>
+          <Field
+            label="API key"
+            hint="Used to read and (in two-way) update Zero. Stored encrypted."
+          >
+            <Input
+              type="password"
+              value={apiKey}
+              onChange={(e) => {
+                setApiKey(e.target.value)
+                setWorkspaces([])
+                setWorkspaceId("")
+              }}
+              autoComplete="off"
+            />
+          </Field>
+          {choosing && (
+            <Field label="Workspace" hint="This key can see several Zero workspaces.">
+              <Select value={workspaceId} onValueChange={setWorkspaceId}>
+                <SelectTrigger aria-label="Zero workspace">
+                  <SelectValue placeholder="Choose a workspace" />
+                </SelectTrigger>
+                <SelectContent>
+                  {workspaces.map((w) => (
+                    <SelectItem key={w.id} value={w.id}>
+                      {w.name}
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+            </Field>
+          )}
+          <ConnectFormFooter
+            error={connect.error instanceof ZeroWorkspaceChoice ? undefined : connect.error}
+            onCancel={() => {
+              setConnecting(false)
+              setWorkspaces([])
+            }}
+            pending={connect.isPending}
+            disabled={!apiKey.trim() || (choosing && !workspaceId)}
           />
         </form>
       )}
@@ -1202,7 +1479,7 @@ function ApolloCard() {
   const status = useQuery({ queryKey: ["apolloStatus"], queryFn: api.getApolloStatus })
   const detail = INTEGRATION_INFO.apollo
   const [apiKey, setApiKey] = useState("")
-  const [connecting, setConnecting] = useState(false)
+  const [connecting, setConnecting] = useState(true)
 
   const connect = useMutation({
     mutationFn: () => api.connectApollo(apiKey.trim()),
@@ -1330,7 +1607,7 @@ function ClayCard() {
   const detail = INTEGRATION_INFO.clay
   const [tableWebhookUrl, setTableWebhookUrl] = useState("")
   const [apiKey, setApiKey] = useState("")
-  const [connecting, setConnecting] = useState(false)
+  const [connecting, setConnecting] = useState(true)
 
   const connect = useMutation({
     mutationFn: () =>

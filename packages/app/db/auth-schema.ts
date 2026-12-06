@@ -1,7 +1,8 @@
-import { relations } from "drizzle-orm"
+import { relations, sql } from "drizzle-orm"
 import {
   bigserial,
   boolean,
+  check,
   index,
   integer,
   jsonb,
@@ -239,11 +240,9 @@ export const orgIntegrationSettings = pgTable("org_integration_settings", {
   orgId: text("org_id")
     .primaryKey()
     .references(() => organization.id, { onDelete: "cascade" }),
-  googleSyncEnabled: boolean("google_sync_enabled"),
   googleWatchEnabled: boolean("google_watch_enabled"),
   slackSyncEnabled: boolean("slack_sync_enabled"),
   posthogSyncEnabled: boolean("posthog_sync_enabled"),
-  linearSyncEnabled: boolean("linear_sync_enabled"),
   apolloEnrichCacheEnabled: boolean("apollo_enrich_cache_enabled"),
   apolloEnrichCacheTtlDays: integer("apollo_enrich_cache_ttl_days"),
   analyticsCacheTtlMs: integer("analytics_cache_ttl_ms"),
@@ -277,12 +276,8 @@ export const googleConnection = pgTable(
     status: text("status").notNull().default("connected"),
     lastSyncAt: timestamp("last_sync_at", { withTimezone: true }),
     lastError: text("last_error"),
-    // Display-widget concept mappings (synced data → record versions). `concept_id`/
-    // `field_map` hold the Calendar→Event mapping; `gmail_*` hold the Gmail→Email
-    // mapping. Each stores `{ logicalKey -> field id }`; provisioned once on first
-    // sync and reused (so concept/field renames never re-trigger creation).
-    conceptId: text("concept_id"),
-    fieldMap: jsonb("field_map").$type<Record<string, string>>().notNull().default({}),
+    // Gmail→Email concept mapping (`{ logicalKey -> field id }`). Calendar's lives
+    // on its `integration_binding` row; Gmail is disabled and not yet migrated.
     gmailConceptId: text("gmail_concept_id"),
     gmailFieldMap: jsonb("gmail_field_map").$type<Record<string, string>>().notNull().default({}),
     connectedAt: timestamp("connected_at", { withTimezone: true }).defaultNow().notNull(),
@@ -323,13 +318,12 @@ export const googleCalendarSync = pgTable(
       .notNull()
       .references(() => googleConnection.id, { onDelete: "cascade" }),
     calendarId: text("calendar_id").notNull().default("primary"),
-    syncToken: text("sync_token"),
+    // Push-watch state only. The sync cursor (syncToken), last sync and last
+    // error live on the calendar's `integration_binding`.
     watchChannelId: text("watch_channel_id"),
     watchResourceId: text("watch_resource_id"),
     watchToken: text("watch_token"),
     watchExpiresAt: timestamp("watch_expires_at", { withTimezone: true }),
-    lastSyncedAt: timestamp("last_synced_at", { withTimezone: true }),
-    lastError: text("last_error"),
     updatedAt: timestamp("updated_at", { withTimezone: true })
       .defaultNow()
       .$onUpdate(() => /* @__PURE__ */ new Date())
@@ -338,42 +332,6 @@ export const googleCalendarSync = pgTable(
   (table) => [
     uniqueIndex("google_calendar_sync_conn_calendar_uq").on(table.connectionId, table.calendarId),
     index("google_calendar_watch_exp_idx").on(table.watchExpiresAt),
-  ],
-)
-
-export const googleCalendarEvent = pgTable(
-  "google_calendar_event",
-  {
-    id: uuid("id").primaryKey().defaultRandom(),
-    connectionId: uuid("connection_id")
-      .notNull()
-      .references(() => googleConnection.id, { onDelete: "cascade" }),
-    orgId: text("org_id").notNull(),
-    userId: text("user_id").notNull(),
-    calendarId: text("calendar_id").notNull().default("primary"),
-    googleEventId: text("google_event_id").notNull(),
-    etag: text("etag"),
-    status: text("status"),
-    summary: text("summary"),
-    description: text("description"),
-    location: text("location"),
-    htmlLink: text("html_link"),
-    startAt: timestamp("start_at", { withTimezone: true }),
-    endAt: timestamp("end_at", { withTimezone: true }),
-    allDay: boolean("all_day").notNull().default(false),
-    attendees: jsonb("attendees").notNull().default([]),
-    raw: jsonb("raw").notNull().default({}),
-    googleUpdatedAt: timestamp("google_updated_at", { withTimezone: true }),
-    deletedAt: timestamp("deleted_at", { withTimezone: true }),
-    syncedAt: timestamp("synced_at", { withTimezone: true }).defaultNow().notNull(),
-  },
-  (table) => [
-    uniqueIndex("google_calendar_event_provider_uq").on(
-      table.connectionId,
-      table.calendarId,
-      table.googleEventId,
-    ),
-    index("google_calendar_event_list_idx").on(table.orgId, table.userId, table.startAt),
   ],
 )
 
@@ -708,11 +666,6 @@ export const linearConnection = pgTable(
     // The Linear user the key authenticates as (from the `viewer` query).
     viewerId: text("viewer_id"),
     viewerName: text("viewer_name"),
-    // Phase-1 KM mapping: the org-local "Ticket" concept synced issues mirror
-    // into, plus a {logicalKey -> field id} map. Concepts/fields are renameable
-    // and keyed by id, so we pin ids (never names). Provisioned on first sync.
-    conceptId: text("concept_id"),
-    fieldMap: jsonb("field_map").$type<Record<string, string>>().notNull().default({}),
     status: text("status").notNull().default("connected"),
     lastSyncAt: timestamp("last_sync_at", { withTimezone: true }),
     lastError: text("last_error"),
@@ -731,63 +684,36 @@ export const linearConnection = pgTable(
 )
 
 /**
- * Synced Linear issues, keyed by (org, linear_id). One row per issue; common
- * generic attributes (identifier/title/state/assignee/team/priority) are
- * denormalized for cheap querying, with the full node preserved in `raw`. No
- * Kahuna concept/field mapping happens here — that is deferred.
+ * Zero CRM (zero.inc) — one org-wide API-key connection bound to ONE Zero
+ * workspace. No mirror/audit tables of its own: companies, contacts and deals
+ * sync through `integration_binding`/`integration_link` like every connector.
  */
-export const linearIssue = pgTable(
-  "linear_issue",
+export const zeroConnection = pgTable(
+  "zero_connection",
   {
     id: uuid("id").primaryKey().defaultRandom(),
-    connectionId: uuid("connection_id")
+    orgId: text("org_id")
       .notNull()
-      .references(() => linearConnection.id, { onDelete: "cascade" }),
-    orgId: text("org_id").notNull(),
-    // Linear's global issue id (a uuid); `identifier` is the human key, e.g. ENG-123.
-    linearId: text("linear_id").notNull(),
-    identifier: text("identifier"),
-    title: text("title"),
-    // Workflow state name + its category type (backlog/unstarted/started/
-    // completed/canceled) — the type drives later status mapping, generically.
-    state: text("state"),
-    stateType: text("state_type"),
-    assigneeId: text("assignee_id"),
-    assigneeName: text("assignee_name"),
-    teamId: text("team_id"),
-    teamKey: text("team_key"),
-    priority: integer("priority"),
-    url: text("url"),
-    // Linear-side last-updated timestamp (NOT row-managed).
-    updatedAt: timestamp("updated_at", { withTimezone: true }),
-    raw: jsonb("raw").notNull().default({}),
-    syncedAt: timestamp("synced_at", { withTimezone: true }).defaultNow().notNull(),
+      .references(() => organization.id, { onDelete: "cascade" }),
+    // The member who connected — synced writes are attributed to them.
+    userId: text("user_id")
+      .notNull()
+      .references(() => user.id, { onDelete: "cascade" }),
+    // Zero API key, encrypted at rest (nulled on disconnect).
+    token: text("token"),
+    workspaceId: text("workspace_id").notNull(),
+    workspaceName: text("workspace_name"),
+    status: text("status").notNull().default("connected"),
+    connectedAt: timestamp("connected_at", { withTimezone: true }).defaultNow().notNull(),
+    disconnectedAt: timestamp("disconnected_at", { withTimezone: true }),
+    updatedAt: timestamp("updated_at", { withTimezone: true })
+      .defaultNow()
+      .$onUpdate(() => /* @__PURE__ */ new Date())
+      .notNull(),
   },
   (table) => [
-    uniqueIndex("linear_issue_org_linear_uq").on(table.orgId, table.linearId),
-    index("linear_issue_org_identifier_idx").on(table.orgId, table.identifier),
-    index("linear_issue_org_state_idx").on(table.orgId, table.state),
-  ],
-)
-
-/** Dedupe + audit trail for the inbound webhook receiver. */
-export const linearWebhookEvent = pgTable(
-  "linear_webhook_event",
-  {
-    id: uuid("id").primaryKey().defaultRandom(),
-    orgId: text("org_id"),
-    connectionId: uuid("connection_id"),
-    dedupeKey: text("dedupe_key").notNull(),
-    action: text("action"),
-    entityType: text("entity_type"),
-    entityId: text("entity_id"),
-    payload: jsonb("payload").notNull().default({}),
-    receivedAt: timestamp("received_at", { withTimezone: true }).defaultNow().notNull(),
-  },
-  (table) => [
-    uniqueIndex("linear_webhook_event_dedupe_uq").on(table.dedupeKey),
-    index("linear_webhook_event_org_idx").on(table.orgId, table.receivedAt),
-    index("linear_webhook_event_received_idx").on(table.receivedAt),
+    uniqueIndex("zero_connection_org_uq").on(table.orgId),
+    index("zero_connection_status_idx").on(table.status),
   ],
 )
 
@@ -1213,5 +1139,223 @@ export const clayAuditLog = pgTable(
     index("clay_audit_log_org_idx").on(table.orgId, table.createdAt),
     // Retention purge scans by age alone, which the (org_id, created_at) index can't serve.
     index("clay_audit_log_created_idx").on(table.createdAt),
+  ],
+)
+
+// ── generic connector substrate ─────────────────────────────────────────────────
+//
+// Every connector (server/integrations/connector.ts) shares these instead of
+// growing its own mirror/dedupe/audit tables. A connector keeps only its
+// credential table (`<x>_connection`) and any provider-private state.
+
+/**
+ * One synced object type of one connection, bound to the concept it mirrors
+ * into: e.g. (zero, connection X, "deal") → concept "Zero - Deal". Concepts and
+ * fields are renameable, so the binding pins ids (`concept_id`, `field_map` =
+ * {connector field key → field id}) and never matches by name again.
+ *
+ * `mode`: `one_way` (remote → Kahuna, synced fields locked) or `two_way` (local
+ * edits to the connector's writable fields are queued and pushed).
+ * `cursor`: the connector's opaque incremental-pull position.
+ */
+export const integrationBinding = pgTable(
+  "integration_binding",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    orgId: text("org_id")
+      .notNull()
+      .references(() => organization.id, { onDelete: "cascade" }),
+    connector: text("connector").notNull(),
+    // The connector's own connection row id (its table differs per connector).
+    connectionId: text("connection_id").notNull(),
+    objectType: text("object_type").notNull(),
+    conceptId: text("concept_id"),
+    fieldMap: jsonb("field_map").$type<Record<string, string>>().notNull().default({}),
+    // Mapped into a member's own concept: the source key whose value finds an
+    // existing record to link instead of creating a duplicate (e.g. "domain").
+    matchKey: text("match_key"),
+    mode: text("mode").notNull().default("one_way"),
+    // Which remote objects sync: "all" (minus excluded picks) or "selected"
+    // (only included picks). See integration_pick.
+    scopeMode: text("scope_mode").notNull().default("all"),
+    // Off until a member turns it on: connecting never imports by itself — they
+    // set Fields / Records, preview, then enable. Off = no pulls, fetches or pushes.
+    enabled: boolean("enabled").notNull().default(false),
+    cursor: jsonb("cursor"),
+    lastSyncAt: timestamp("last_sync_at", { withTimezone: true }),
+    lastFullSyncAt: timestamp("last_full_sync_at", { withTimezone: true }),
+    lastError: text("last_error"),
+    createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
+    updatedAt: timestamp("updated_at", { withTimezone: true })
+      .defaultNow()
+      .$onUpdate(() => /* @__PURE__ */ new Date())
+      .notNull(),
+  },
+  (table) => [
+    uniqueIndex("integration_binding_object_uq").on(
+      table.connector,
+      table.connectionId,
+      table.objectType,
+    ),
+    index("integration_binding_org_idx").on(table.orgId, table.connector),
+  ],
+)
+
+/**
+ * A member's per-object choice for one remote object of a binding: `included`
+ * (synced while the binding's scope is "selected") or excluded (never synced,
+ * whatever the scope). Absent = follows the scope. `label` is the remote title
+ * at pick time, so the list reads without asking the provider.
+ */
+export const integrationPick = pgTable(
+  "integration_pick",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    bindingId: uuid("binding_id")
+      .notNull()
+      .references(() => integrationBinding.id, { onDelete: "cascade" }),
+    orgId: text("org_id").notNull(),
+    externalId: text("external_id").notNull(),
+    included: boolean("included").notNull(),
+    label: text("label"),
+    createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
+  },
+  (table) => [uniqueIndex("integration_pick_uq").on(table.bindingId, table.externalId)],
+)
+
+/**
+ * External object ↔ Kahuna record, per binding. Replaces the per-connector
+ * mirror tables: the record IS the copy; this row only says which remote object
+ * it is and what the remote looked like when we last agreed (`base_state`,
+ * {field id → value}) — the base for two-way conflict detection.
+ *
+ * `record_id` is the lineage (`records.id`), stable across versions.
+ * `external_id` is null for a record created locally whose remote create is
+ * still queued (two-way); it is filled in when the push lands.
+ */
+export const integrationLink = pgTable(
+  "integration_link",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    bindingId: uuid("binding_id")
+      .notNull()
+      .references(() => integrationBinding.id, { onDelete: "cascade" }),
+    orgId: text("org_id").notNull(),
+    externalId: text("external_id"),
+    recordId: uuid("record_id").notNull(),
+    baseState: jsonb("base_state").$type<Record<string, unknown>>().notNull().default({}),
+    externalUpdatedAt: timestamp("external_updated_at", { withTimezone: true }),
+    // Set when the remote object was deleted (its record is archived, not purged).
+    remoteDeletedAt: timestamp("remote_deleted_at", { withTimezone: true }),
+    // Last full (snapshot) pull that saw this object — unseen after a complete
+    // snapshot means deleted upstream.
+    seenAt: timestamp("seen_at", { withTimezone: true }).defaultNow().notNull(),
+    createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
+    updatedAt: timestamp("updated_at", { withTimezone: true })
+      .defaultNow()
+      .$onUpdate(() => /* @__PURE__ */ new Date())
+      .notNull(),
+  },
+  (table) => [
+    uniqueIndex("integration_link_external_uq").on(table.bindingId, table.externalId),
+    uniqueIndex("integration_link_record_uq").on(table.bindingId, table.recordId),
+    index("integration_link_record_idx").on(table.orgId, table.recordId),
+  ],
+)
+
+/**
+ * Two-way sync outbox: a local edit to a synced field, waiting to be pushed.
+ * Written in the SAME transaction as the record edit (so an edit made while the
+ * provider is unreachable is never lost), drained by the `integration.push` job.
+ * One row per edit; the push coalesces to the newest value per field and deletes
+ * only the rows it read, so an edit landing mid-push is pushed next time.
+ */
+export const integrationPendingChange = pgTable(
+  "integration_pending_change",
+  {
+    id: bigserial("id", { mode: "number" }).primaryKey(),
+    linkId: uuid("link_id")
+      .notNull()
+      .references(() => integrationLink.id, { onDelete: "cascade" }),
+    orgId: text("org_id").notNull(),
+    // Field id (not spec key) — what the record patch carried. null = record create.
+    fieldId: text("field_id"),
+    value: jsonb("value"),
+    createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
+  },
+  (table) => [index("integration_pending_change_link_idx").on(table.linkId, table.id)],
+)
+
+/**
+ * A field both sides changed since they last agreed (or a local edit to an
+ * object deleted upstream). The remote value wins on the record; the local one
+ * is kept here until a member picks: keep theirs (resolve) or keep mine (re-push).
+ */
+export const integrationConflict = pgTable(
+  "integration_conflict",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    linkId: uuid("link_id")
+      .notNull()
+      .references(() => integrationLink.id, { onDelete: "cascade" }),
+    orgId: text("org_id").notNull(),
+    recordId: uuid("record_id").notNull(),
+    // "field" | "deleted"
+    kind: text("kind").notNull().default("field"),
+    fieldId: text("field_id"),
+    localValue: jsonb("local_value"),
+    remoteValue: jsonb("remote_value"),
+    baseValue: jsonb("base_value"),
+    createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
+    resolvedAt: timestamp("resolved_at", { withTimezone: true }),
+    // "local" | "remote"
+    resolution: text("resolution"),
+    resolvedBy: text("resolved_by"),
+  },
+  (table) => [
+    index("integration_conflict_open_idx")
+      .on(table.orgId, table.recordId)
+      .where(sql`${table.resolvedAt} IS NULL`),
+    check("integration_conflict_kind_ck", sql`${table.kind} IN ('field', 'deleted')`),
+  ],
+)
+
+/** Inbound webhook dedupe, all connectors. A repeat delivery hits the unique key. */
+export const integrationWebhookEvent = pgTable(
+  "integration_webhook_event",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    connector: text("connector").notNull(),
+    orgId: text("org_id"),
+    connectionId: text("connection_id"),
+    dedupeKey: text("dedupe_key").notNull(),
+    summary: jsonb("summary").notNull().default({}),
+    receivedAt: timestamp("received_at", { withTimezone: true }).defaultNow().notNull(),
+  },
+  (table) => [
+    uniqueIndex("integration_webhook_event_dedupe_uq").on(table.connector, table.dedupeKey),
+    index("integration_webhook_event_received_idx").on(table.receivedAt),
+  ],
+)
+
+/** Who did what through an integration, all connectors. */
+export const integrationAuditLog = pgTable(
+  "integration_audit_log",
+  {
+    id: bigserial("id", { mode: "number" }).primaryKey(),
+    connector: text("connector").notNull(),
+    orgId: text("org_id").notNull(),
+    userId: text("user_id"),
+    connectionId: text("connection_id"),
+    action: text("action").notNull(),
+    status: text("status").notNull().default("ok"),
+    subjectKind: text("subject_kind"),
+    subjectId: text("subject_id"),
+    detail: jsonb("detail").notNull().default({}),
+    createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
+  },
+  (table) => [
+    index("integration_audit_log_org_idx").on(table.orgId, table.connector, table.createdAt),
+    index("integration_audit_log_created_idx").on(table.createdAt),
   ],
 )

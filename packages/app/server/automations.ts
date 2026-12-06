@@ -322,8 +322,7 @@ const linearTarget = (orgId: string, subject: ActOn | null) =>
       const conn = await linearConnectionForOrg(orgId)
       if (!conn) return { ok: false, note: "Linear not connected" }
       const issueId = await linearIssueIdForRecordVersion(conn, {
-        conceptId: subject.conceptId,
-        state: subject.recordVersion.state as Record<string, unknown>,
+        recordId: subject.recordVersion.recordId,
       })
       if (!issueId) return { ok: false, note: "not a Linear ticket" }
       return { ok: true, conn, issueId }

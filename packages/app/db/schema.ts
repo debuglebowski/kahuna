@@ -671,22 +671,59 @@ export const attachmentVersions = pgTable(
 )
 
 /**
- * Blob keys waiting to be deleted from the BlobStore. Every path that drops bytes
- * enqueues the keys INSIDE its transaction, deletes them after commit, and
- * removes the row once the store confirms; whatever fails (store down, crash
- * between commit and delete) is retried by the retention tick. So a committed
- * delete can never silently leave bytes behind.
+ * The durable **job queue** — one table for every piece of work that must happen
+ * eventually, survive a crash, and be retried: blob deletions, integration
+ * pushes/fetches, external automation actions. See `engine/services/jobs.ts`.
  *
- * Deliberately NOT org-scoped-purged: deleting an org enqueues its keys here, and
- * the queue must outlive the org to drain them.
+ * - Enqueued INSIDE the caller's transaction, so work exists iff the change that
+ *   caused it committed (transactional outbox).
+ * - Claimed with `FOR UPDATE SKIP LOCKED`; a lease (`lease_until`) recovers work a
+ *   crashed worker held.
+ * - `ordering_key`: jobs sharing a key run strictly in `id` order — a younger job
+ *   waits while any older one is not `done` (including `dead`: a failure blocks
+ *   its key rather than letting later changes overtake it).
+ * - `dedupe_key`: at most one pending/running job per key.
+ * - `dead` = gave up after `max_attempts` (or a fatal error); kept and visible,
+ *   re-queueable. `done` rows are purged by the retention tick.
+ *
+ * Deliberately NOT org-scoped-purged as a whole: deleting an org enqueues its
+ * blob deletions here, and those must outlive the org to drain.
  */
-export const blobDeletions = pgTable("blob_deletions", {
-  contentRef: text("content_ref").primaryKey(),
-  orgId: text("org_id"),
-  enqueuedAt: timestamp("enqueued_at", { withTimezone: true }).notNull().defaultNow(),
-  attempts: integer("attempts").notNull().default(0),
-  lastError: text("last_error"),
-})
+export const jobs = pgTable(
+  "jobs",
+  {
+    id: bigserial("id", { mode: "number" }).primaryKey(),
+    orgId: text("org_id"),
+    kind: text("kind").notNull(),
+    orderingKey: text("ordering_key"),
+    dedupeKey: text("dedupe_key"),
+    payload: jsonb("payload").notNull().default(sql`'{}'::jsonb`),
+    // "pending" | "running" | "done" | "dead".
+    status: text("status").notNull().default("pending"),
+    attempts: integer("attempts").notNull().default(0),
+    maxAttempts: integer("max_attempts").notNull().default(10),
+    runAfter: timestamp("run_after", { withTimezone: true }).notNull().defaultNow(),
+    leaseUntil: timestamp("lease_until", { withTimezone: true }),
+    lastError: text("last_error"),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+    updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
+    finishedAt: timestamp("finished_at", { withTimezone: true }),
+  },
+  (t) => [
+    check("jobs_status_ck", sql`${t.status} IN ('pending', 'running', 'done', 'dead')`),
+    // The claim scan: due work only.
+    index("jobs_due_idx").on(t.runAfter, t.id).where(sql`${t.status} IN ('pending', 'running')`),
+    // The per-key ordering check ("is anything older on my key unfinished?").
+    index("jobs_ordering_idx")
+      .on(t.orderingKey, t.id)
+      .where(sql`${t.orderingKey} IS NOT NULL AND ${t.status} <> 'done'`),
+    uniqueIndex("jobs_dedupe_uq")
+      .on(t.dedupeKey)
+      .where(sql`${t.dedupeKey} IS NOT NULL AND ${t.status} IN ('pending', 'running')`),
+    // Failed-jobs lists + retention of finished rows.
+    index("jobs_status_idx").on(t.status, t.kind, t.orgId),
+  ],
+)
 
 /**
  * The cross-cutting **annotation layer** — notes and tasks that hang off any

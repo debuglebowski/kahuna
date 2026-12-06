@@ -78,11 +78,9 @@ describe("integration settings", () => {
   beforeEach(() => {
     clearIntegrationSettingsCacheForTest()
     for (const k of [
-      "GOOGLE_SYNC_ENABLED",
       "GOOGLE_WATCH_ENABLED",
       "SLACK_SYNC_ENABLED",
       "POSTHOG_SYNC_ENABLED",
-      "LINEAR_SYNC_ENABLED",
       "APOLLO_ENRICH_CACHE_ENABLED",
       "APOLLO_ENRICH_CACHE_TTL_DAYS",
       "ANALYTICS_CACHE_TTL_MS",
@@ -98,12 +96,10 @@ describe("integration settings", () => {
   })
 
   describe("deployment defaults", () => {
-    it("keeps each var's polarity: five opt-out, GOOGLE_WATCH_ENABLED opt-in", () => {
+    it("keeps each var's polarity: three opt-out, GOOGLE_WATCH_ENABLED opt-in", () => {
       const d = deploymentDefaults()
-      expect(d.googleSyncEnabled).toBe(true)
       expect(d.slackSyncEnabled).toBe(true)
       expect(d.posthogSyncEnabled).toBe(true)
-      expect(d.linearSyncEnabled).toBe(true)
       expect(d.apolloEnrichCacheEnabled).toBe(true)
       // The odd one out — opt-in, so unset means OFF.
       expect(d.googleWatchEnabled).toBe(false)
@@ -112,18 +108,18 @@ describe("integration settings", () => {
     })
 
     it("honours the sentinels the code actually checks", () => {
-      process.env.GOOGLE_SYNC_ENABLED = "0"
+      process.env.SLACK_SYNC_ENABLED = "0"
       process.env.GOOGLE_WATCH_ENABLED = "1"
       const d = deploymentDefaults()
-      expect(d.googleSyncEnabled).toBe(false)
+      expect(d.slackSyncEnabled).toBe(false)
       expect(d.googleWatchEnabled).toBe(true)
 
       // Anything that isn't the sentinel leaves the default in place — note
       // `.env.production.example` documents `=true`, which the code never read.
-      process.env.GOOGLE_SYNC_ENABLED = "true"
+      process.env.SLACK_SYNC_ENABLED = "true"
       process.env.GOOGLE_WATCH_ENABLED = "true"
       const d2 = deploymentDefaults()
-      expect(d2.googleSyncEnabled).toBe(true)
+      expect(d2.slackSyncEnabled).toBe(true)
       expect(d2.googleWatchEnabled).toBe(false)
     })
 
@@ -149,30 +145,30 @@ describe("integration settings", () => {
   describe("resolution", () => {
     it("an org with no row gets the deployment defaults", async () => {
       const actor = await signUpAndOrg()
-      process.env.LINEAR_SYNC_ENABLED = "0"
+      process.env.POSTHOG_SYNC_ENABLED = "0"
       expect(await readIntegrationSettings(actor.orgId)).toEqual(deploymentDefaults())
-      expect((await readIntegrationSettings(actor.orgId)).linearSyncEnabled).toBe(false)
+      expect((await readIntegrationSettings(actor.orgId)).posthogSyncEnabled).toBe(false)
     })
 
     /**
      * The reason every column is nullable. With `NOT NULL DEFAULT true`, writing
      * ONE toggle would materialize the row and its defaults would silently
-     * override the env for the other seven — so a deployment shipping
-     * GOOGLE_SYNC_ENABLED=0 would see Google sync switch itself back on the
-     * first time an admin touched the Linear card.
+     * override the env for the other ones — so a deployment shipping
+     * SLACK_SYNC_ENABLED=0 would see Slack sync switch itself back on the
+     * first time an admin touched the PostHog card.
      */
-    it("an override on one setting leaves the other seven inheriting env", async () => {
+    it("an override on one setting leaves the other ones inheriting env", async () => {
       const actor = await signUpAndOrg()
-      process.env.GOOGLE_SYNC_ENABLED = "0"
+      process.env.SLACK_SYNC_ENABLED = "0"
       process.env.APOLLO_ENRICH_CACHE_TTL_DAYS = "7"
 
-      await writeIntegrationSettings(actor.orgId, { linearSyncEnabled: false })
+      await writeIntegrationSettings(actor.orgId, { posthogSyncEnabled: false })
 
       const s = await readIntegrationSettings(actor.orgId)
-      expect(s.linearSyncEnabled).toBe(false)
-      expect(s.googleSyncEnabled).toBe(false) // still from env, not re-enabled
+      expect(s.posthogSyncEnabled).toBe(false)
+      expect(s.slackSyncEnabled).toBe(false) // still from env, not re-enabled
       expect(s.apolloEnrichCacheTtlDays).toBe(7)
-      expect(s.slackSyncEnabled).toBe(true)
+      expect(s.apolloEnrichCacheEnabled).toBe(true)
     })
 
     it("null clears an override back to inheriting", async () => {
@@ -217,9 +213,9 @@ describe("integration settings", () => {
 
   it("a write invalidates the memo in-process", async () => {
     const actor = await signUpAndOrg()
-    expect((await readIntegrationSettings(actor.orgId)).googleSyncEnabled).toBe(true)
-    await writeIntegrationSettings(actor.orgId, { googleSyncEnabled: false })
-    expect((await readIntegrationSettings(actor.orgId)).googleSyncEnabled).toBe(false)
+    expect((await readIntegrationSettings(actor.orgId)).posthogSyncEnabled).toBe(true)
+    await writeIntegrationSettings(actor.orgId, { posthogSyncEnabled: false })
+    expect((await readIntegrationSettings(actor.orgId)).posthogSyncEnabled).toBe(false)
   })
 
   describe("endpoints", () => {
@@ -239,19 +235,19 @@ describe("integration settings", () => {
       const owner = await signUpAndOrg()
       const member = await addPlainMember(owner.orgId)
 
-      const denied = await post(member, { linearSyncEnabled: false })
+      const denied = await post(member, { posthogSyncEnabled: false })
       expect(denied.status).toBe(403)
       // The member's attempt wrote nothing.
-      expect((await readIntegrationSettings(owner.orgId)).linearSyncEnabled).toBe(true)
+      expect((await readIntegrationSettings(owner.orgId)).posthogSyncEnabled).toBe(true)
 
-      expect((await post(owner, { linearSyncEnabled: false })).status).toBe(200)
-      expect((await readIntegrationSettings(owner.orgId)).linearSyncEnabled).toBe(false)
+      expect((await post(owner, { posthogSyncEnabled: false })).status).toBe(200)
+      expect((await readIntegrationSettings(owner.orgId)).posthogSyncEnabled).toBe(false)
     })
 
     it("rejects wrong types, out-of-range numbers, and empty patches", async () => {
       const owner = await signUpAndOrg()
 
-      expect((await post(owner, { linearSyncEnabled: "no" })).status).toBe(400)
+      expect((await post(owner, { posthogSyncEnabled: "no" })).status).toBe(400)
       expect((await post(owner, { apolloEnrichCacheTtlDays: 0 })).status).toBe(400)
       expect((await post(owner, { apolloEnrichCacheTtlDays: 1.5 })).status).toBe(400)
       expect((await post(owner, { analyticsCacheTtlMs: -1 })).status).toBe(400)
@@ -264,14 +260,14 @@ describe("integration settings", () => {
 
     it("a patch touches only the keys it names, and both toggles land", async () => {
       const owner = await signUpAndOrg()
-      await post(owner, { googleSyncEnabled: false, googleWatchEnabled: true })
-      await post(owner, { linearSyncEnabled: false })
+      await post(owner, { slackSyncEnabled: false, googleWatchEnabled: true })
+      await post(owner, { posthogSyncEnabled: false })
 
       const o = await readIntegrationOverrides(owner.orgId)
-      expect(o.googleSyncEnabled).toBe(false)
+      expect(o.slackSyncEnabled).toBe(false)
       expect(o.googleWatchEnabled).toBe(true)
-      expect(o.linearSyncEnabled).toBe(false)
-      expect(o.slackSyncEnabled).toBeNull()
+      expect(o.posthogSyncEnabled).toBe(false)
+      expect(o.apolloEnrichCacheEnabled).toBeNull()
     })
   })
 

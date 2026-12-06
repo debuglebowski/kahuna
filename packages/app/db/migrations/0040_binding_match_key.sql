@@ -1,0 +1,1 @@
+ALTER TABLE "integration_binding" ADD COLUMN "match_key" text;

@@ -1,6 +1,6 @@
 import { Duration, Effect, Schedule } from "effect"
 import type { Pool } from "pg"
-import { drainBlobDeletions, sweepExpiredStaged } from "#engine"
+import { sweepExpiredStaged } from "#engine"
 import { pool } from "./db"
 import { AppRuntime } from "./runtime"
 
@@ -29,6 +29,8 @@ export interface RetentionConfig {
   dedupeDays: number
   /** Finished Clay jobs, by `pushed_at`. */
   clayJobDays: number
+  /** Completed `jobs` rows, by `finished_at`. Dead jobs are kept (visible failures). */
+  jobsDoneDays: number
 }
 
 const DEFAULTS: RetentionConfig = {
@@ -38,6 +40,7 @@ const DEFAULTS: RetentionConfig = {
   disconnectedDays: 30,
   dedupeDays: 30,
   clayJobDays: 90,
+  jobsDoneDays: 7,
 }
 
 const ENV_KEYS: Record<keyof RetentionConfig, string> = {
@@ -47,6 +50,7 @@ const ENV_KEYS: Record<keyof RetentionConfig, string> = {
   disconnectedDays: "RETENTION_DISCONNECTED_DAYS",
   dedupeDays: "RETENTION_DEDUPE_DAYS",
   clayJobDays: "RETENTION_CLAY_JOB_DAYS",
+  jobsDoneDays: "RETENTION_JOBS_DONE_DAYS",
 }
 
 /** Unset or unparseable → the default; `0` → disabled. */
@@ -72,6 +76,7 @@ interface Rule {
 }
 
 const AUDIT_TABLES = [
+  "integration_audit_log",
   "google_audit_log",
   "posthog_audit_log",
   "linear_audit_log",
@@ -82,14 +87,13 @@ const AUDIT_TABLES = [
 
 /** Mirror tables → the connection table that owns them. */
 const MIRRORS: [table: string, connection: string][] = [
-  ["google_calendar_event", "google_connection"],
   ["google_gmail_thread", "google_connection"],
   ["google_gmail_message", "google_connection"],
   // Sync cursors go with the rows they describe, so a reconnect does a full
   // sync instead of an incremental one against data that is no longer there.
+  // (`google_calendar_sync` is watch state only now — its cursor is on the binding.)
   ["google_calendar_sync", "google_connection"],
   ["google_gmail_sync", "google_connection"],
-  ["linear_issue", "linear_connection"],
   ["posthog_person_metric", "posthog_connection"],
   ["clay_job", "clay_connection"],
 ]
@@ -125,7 +129,7 @@ const buildRules = (cfg: RetentionConfig): Rule[] => [
     where: `coalesce(x.last_message_at, x.synced_at) < $1
       AND NOT ${threadLinked("x.org_id", "x.user_id", "x.thread_id")}`,
   },
-  ...["google_calendar_event", "google_gmail_thread", "google_gmail_message"].map((table) => ({
+  ...["google_gmail_thread", "google_gmail_message"].map((table) => ({
     name: "deleted-upstream",
     days: cfg.deletedUpstreamDays,
     table,
@@ -138,7 +142,7 @@ const buildRules = (cfg: RetentionConfig): Rule[] => [
     where: `x.connection_id IN (SELECT id FROM ${connection}
       WHERE status = 'disconnected' AND disconnected_at < $1)`,
   })),
-  ...["posthog_webhook_event", "linear_webhook_event", "slack_event", "clay_notification"].map(
+  ...["integration_webhook_event", "posthog_webhook_event", "slack_event", "clay_notification"].map(
     (table) => ({
       name: "dedupe",
       days: cfg.dedupeDays,
@@ -157,6 +161,12 @@ const buildRules = (cfg: RetentionConfig): Rule[] => [
     days: cfg.clayJobDays,
     table: "clay_job",
     where: "x.status <> 'pending' AND x.pushed_at < $1",
+  },
+  {
+    name: "jobs-done",
+    days: cfg.jobsDoneDays,
+    table: "jobs",
+    where: "x.status = 'done' AND x.finished_at < $1",
   },
 ]
 
@@ -218,14 +228,6 @@ const tickOnce = Effect.gen(function* () {
     ),
   )
   if (staged > 0) yield* Effect.logInfo("swept expired staged uploads", { staged })
-  // Blob deletions a purge queued but couldn't finish (store down, crash after
-  // commit) — and every org deletion's bytes. Retried each tick until confirmed.
-  const blobs = yield* drainBlobDeletions().pipe(
-    Effect.catchCause((cause) =>
-      Effect.logError("blob deletion drain error", cause).pipe(Effect.as(0)),
-    ),
-  )
-  if (blobs > 0) yield* Effect.logInfo("deleted queued blobs", { blobs })
 })
 
 let started = false

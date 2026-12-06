@@ -36,11 +36,9 @@ const json = (body: unknown, status = 200) => Response.json(body, { status })
 
 /** Fully resolved — every field has a value, nothing is null. */
 export interface IntegrationSettings {
-  readonly googleSyncEnabled: boolean
   readonly googleWatchEnabled: boolean
   readonly slackSyncEnabled: boolean
   readonly posthogSyncEnabled: boolean
-  readonly linearSyncEnabled: boolean
   readonly apolloEnrichCacheEnabled: boolean
   readonly apolloEnrichCacheTtlDays: number
   readonly analyticsCacheTtlMs: number
@@ -55,7 +53,7 @@ type OverridePatch = { -readonly [K in keyof IntegrationOverrides]?: Integration
 
 // ── env parsing ───────────────────────────────────────────────────────────────
 
-/** Default ON: only the literal "0" disables. Five of the six booleans. */
+/** Default ON: only the literal "0" disables. Three of the four booleans. */
 const boolOn = (v: string | undefined): boolean => v !== "0"
 
 /**
@@ -98,11 +96,9 @@ const MIN_ANALYTICS_TTL_MS = 0
  * turn the whole integration suite into a live-network suite.
  */
 export const deploymentDefaults = (): IntegrationSettings => ({
-  googleSyncEnabled: boolOn(process.env.GOOGLE_SYNC_ENABLED),
   googleWatchEnabled: boolOff(process.env.GOOGLE_WATCH_ENABLED),
   slackSyncEnabled: boolOn(process.env.SLACK_SYNC_ENABLED),
   posthogSyncEnabled: boolOn(process.env.POSTHOG_SYNC_ENABLED),
-  linearSyncEnabled: boolOn(process.env.LINEAR_SYNC_ENABLED),
   apolloEnrichCacheEnabled: boolOn(process.env.APOLLO_ENRICH_CACHE_ENABLED),
   apolloEnrichCacheTtlDays: num(process.env.APOLLO_ENRICH_CACHE_TTL_DAYS, 30, MIN_APOLLO_TTL_DAYS),
   analyticsCacheTtlMs: num(process.env.ANALYTICS_CACHE_TTL_MS, 60_000, MIN_ANALYTICS_TTL_MS),
@@ -118,11 +114,9 @@ export const clearIntegrationSettingsCacheForTest = (): void => cache.clear()
 const loadOverrides = async (orgId: string): Promise<IntegrationOverrides | null> => {
   const [row] = await db
     .select({
-      googleSyncEnabled: orgIntegrationSettings.googleSyncEnabled,
       googleWatchEnabled: orgIntegrationSettings.googleWatchEnabled,
       slackSyncEnabled: orgIntegrationSettings.slackSyncEnabled,
       posthogSyncEnabled: orgIntegrationSettings.posthogSyncEnabled,
-      linearSyncEnabled: orgIntegrationSettings.linearSyncEnabled,
       apolloEnrichCacheEnabled: orgIntegrationSettings.apolloEnrichCacheEnabled,
       apolloEnrichCacheTtlDays: orgIntegrationSettings.apolloEnrichCacheTtlDays,
       analyticsCacheTtlMs: orgIntegrationSettings.analyticsCacheTtlMs,
@@ -148,11 +142,9 @@ const clamped = (v: number | null, min: number): number | null =>
   v !== null && Number.isFinite(v) && v >= min ? v : null
 
 const ALL_NULL: IntegrationOverrides = {
-  googleSyncEnabled: null,
   googleWatchEnabled: null,
   slackSyncEnabled: null,
   posthogSyncEnabled: null,
-  linearSyncEnabled: null,
   apolloEnrichCacheEnabled: null,
   apolloEnrichCacheTtlDays: null,
   analyticsCacheTtlMs: null,
@@ -168,11 +160,9 @@ export const readIntegrationSettings = async (orgId: string): Promise<Integratio
   const row = await cachedOverrides(orgId)
   if (!row) return d
   return {
-    googleSyncEnabled: row.googleSyncEnabled ?? d.googleSyncEnabled,
     googleWatchEnabled: row.googleWatchEnabled ?? d.googleWatchEnabled,
     slackSyncEnabled: row.slackSyncEnabled ?? d.slackSyncEnabled,
     posthogSyncEnabled: row.posthogSyncEnabled ?? d.posthogSyncEnabled,
-    linearSyncEnabled: row.linearSyncEnabled ?? d.linearSyncEnabled,
     apolloEnrichCacheEnabled: row.apolloEnrichCacheEnabled ?? d.apolloEnrichCacheEnabled,
     apolloEnrichCacheTtlDays:
       clamped(row.apolloEnrichCacheTtlDays, MIN_APOLLO_TTL_DAYS) ?? d.apolloEnrichCacheTtlDays,
@@ -203,11 +193,9 @@ export const writeIntegrationSettings = async (
 // ── HTTP ──────────────────────────────────────────────────────────────────────
 
 const BOOLEAN_KEYS = [
-  "googleSyncEnabled",
   "googleWatchEnabled",
   "slackSyncEnabled",
   "posthogSyncEnabled",
-  "linearSyncEnabled",
   "apolloEnrichCacheEnabled",
 ] as const
 

@@ -19,7 +19,7 @@
  */
 
 /** An upstream status parsed back out of a connector Error message, if present. */
-const statusOf = (error: unknown): number | null => {
+export const statusOf = (error: unknown): number | null => {
   const tagged = (error as { status?: unknown } | null)?.status
   if (typeof tagged === "number") return tagged
   // The wrappers put it in the message too (`Slack API 429: …`).

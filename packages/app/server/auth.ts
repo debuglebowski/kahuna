@@ -5,6 +5,7 @@ import { APIError, createAuthMiddleware } from "better-auth/api"
 import { organization } from "better-auth/plugins"
 import { asc, eq } from "drizzle-orm"
 import * as schema from "#db"
+import { BLOB_DELETE_JOB, BLOB_DELETE_MAX_ATTEMPTS } from "#engine"
 import { auditAuthResponse } from "./authAudit"
 import {
   domainMatches,
@@ -81,18 +82,26 @@ const ORG_SCOPED_TABLES: ReadonlyArray<string> = [
 /**
  * Delete every engine-owned row for an org — the inverse of the create-time
  * seed. Throws on failure so `beforeDeleteOrganization` aborts the whole
- * deletion. Every file version's bytes are queued in `blob_deletions` in the
- * same transaction; the retention tick deletes them from the store.
+ * deletion. Every file version's bytes are queued as `blob.delete` jobs in the
+ * same transaction; the job worker deletes them from the store.
  */
 async function purgeOrgEngineData(orgId: string): Promise<void> {
   const client = await pool.connect()
   try {
     await client.query("BEGIN")
+    // Work queued for the org dies with it — except its blob deletions, which
+    // must outlive it to drain (and which the next statement adds to).
+    await client.query(`DELETE FROM jobs WHERE org_id = $1 AND kind <> $2`, [
+      orgId,
+      BLOB_DELETE_JOB,
+    ])
     await client.query(
-      `INSERT INTO blob_deletions (content_ref, org_id)
-       SELECT content_ref, org_id FROM attachment_versions WHERE org_id = $1 AND purged_at IS NULL
-       ON CONFLICT (content_ref) DO NOTHING`,
-      [orgId],
+      `INSERT INTO jobs (org_id, kind, payload, dedupe_key, max_attempts)
+       SELECT org_id, $2, jsonb_build_object('contentRef', content_ref), $2 || ':' || content_ref, $3
+       FROM attachment_versions WHERE org_id = $1 AND purged_at IS NULL
+       ON CONFLICT (dedupe_key) WHERE dedupe_key IS NOT NULL AND status IN ('pending', 'running')
+       DO NOTHING`,
+      [orgId, BLOB_DELETE_JOB, BLOB_DELETE_MAX_ATTEMPTS],
     )
     for (const table of ORG_SCOPED_TABLES) {
       await client.query(`DELETE FROM ${table} WHERE org_id = $1`, [orgId])
@@ -106,9 +115,10 @@ async function purgeOrgEngineData(orgId: string): Promise<void> {
   }
 }
 
-/** Carry `org_id` but deliberately survive org deletion. `blob_deletions` is the
- *  queue the deletion itself fills: it must outlive the org to drain its bytes. */
-const ORG_SCOPED_KEPT: ReadonlyArray<string> = ["blob_deletions"]
+/** Carry `org_id` but deliberately survive org deletion. `jobs` is the queue the
+ *  deletion itself fills with blob deletions: those must outlive the org to drain
+ *  its bytes (its other jobs are deleted explicitly above). */
+const ORG_SCOPED_KEPT: ReadonlyArray<string> = ["jobs"]
 
 export { ORG_SCOPED_KEPT, ORG_SCOPED_TABLES }
 

@@ -1,0 +1,1 @@
+ALTER TABLE "org_integration_settings" DROP COLUMN "linear_sync_enabled";

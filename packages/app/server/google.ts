@@ -2,7 +2,6 @@ import { randomUUID } from "node:crypto"
 import { and, eq } from "drizzle-orm"
 import {
   googleAuditLog,
-  googleCalendarEvent,
   googleCalendarSync,
   googleConnection,
   googleGmailMessage,
@@ -25,8 +24,9 @@ import {
   scopesFor,
   splitGrantedScopes,
 } from "./integrations/capabilities"
+import type { Connector, ExternalRecord } from "./integrations/connector"
 import { decryptToken, encryptToken, secretMatches } from "./integrations/crypto"
-import { publicConnectorError } from "./integrations/errors"
+import { statusOf } from "./integrations/errors"
 import { sleepBeforeRetry } from "./integrations/http"
 import { redirect, safeReturnTo } from "./integrations/oauth"
 import {
@@ -35,6 +35,17 @@ import {
   provisionConcept,
   upsertRecordVersionByExternalId,
 } from "./integrations/records"
+import {
+  applyRemote,
+  applyRemoteDeletion,
+  bindingsForConnection,
+  ensureBinding,
+  inScope,
+  isLive,
+  receiveWebhook,
+  registerConnector,
+  syncConnection,
+} from "./integrations/sync"
 import { systemScope } from "./runtime"
 import { oauthRejected, webhookRejected } from "./securityLog"
 import { resolveOrg } from "./session"
@@ -308,18 +319,17 @@ export async function handleGoogleCallback(req: Request) {
     detail: { scopes: grantedScopes },
   })
   const settings = await readIntegrationSettings(org.orgId)
-  if (settings.googleSyncEnabled) {
-    await syncGoogleConnection(connection.id).catch((error) =>
-      audit({
-        orgId: org.orgId,
-        userId: org.actor,
-        connectionId: connection.id,
-        action: "sync.initial",
-        status: "error",
-        detail: { error: String(error) },
-      }),
-    )
-  }
+  // Creates the Calendar binding — off, so nothing imports until the member enables it.
+  await syncGoogleConnection(connection.id).catch((error) =>
+    audit({
+      orgId: org.orgId,
+      userId: org.actor,
+      connectionId: connection.id,
+      action: "sync.initial",
+      status: "error",
+      detail: { error: String(error) },
+    }),
+  )
   if (settings.googleWatchEnabled) {
     await renewWatches(connection.id).catch(() => undefined)
   }
@@ -403,13 +413,16 @@ export async function googleStatus(req: Request) {
     .from(googleCalendarSync)
     .where(eq(googleCalendarSync.connectionId, connection.id))
     .limit(1)
+  // Calendar health lives on its sync binding; the connection row's own fields
+  // cover token refresh failures and the (disabled) Gmail sync.
+  const [binding] = await bindingsForConnection(googleCalendarConnector.id, connection.id)
   return json({
     configured,
     connected: connection.status === "connected",
     email: connection.email,
     scopes: splitGrantedScopes(connection.scopes),
-    lastSyncAt: connection.lastSyncAt,
-    lastError: connection.lastError,
+    lastSyncAt: binding?.lastSyncAt ?? connection.lastSyncAt,
+    lastError: connection.lastError ?? binding?.lastError ?? null,
     calendarWatchExpiresAt: calendar?.watchExpiresAt ?? null,
   })
 }
@@ -421,30 +434,16 @@ export async function syncGoogleConnection(connectionId: string) {
     .where(eq(googleConnection.id, connectionId))
     .limit(1)
   if (connection?.status !== "connected") return
-  if (hasGoogleCapability(connection.scopes, "calendar")) await syncCalendar(connection.id)
-  if (hasGoogleCapability(connection.scopes, "gmail.metadata")) await syncGmail(connection.id)
-  await db
-    .update(googleConnection)
-    .set({ lastSyncAt: new Date(), lastError: null })
-    .where(eq(googleConnection.id, connection.id))
-}
-
-export async function syncGoogleForRequest(req: Request) {
-  const org = await resolveOrg(req)
-  if (!org.ok) return json({ error: org.code }, org.status)
-  const [connection] = await db
-    .select()
-    .from(googleConnection)
-    .where(and(eq(googleConnection.orgId, org.orgId), eq(googleConnection.userId, org.actor)))
-    .limit(1)
-  if (!connection) return json({ error: "NO_GOOGLE_CONNECTION" }, 404)
-  // The org toggle wins over a manual click: this handler is `resolveOrg`, so
-  // without the check any member could sync past an admin's "sync off".
-  if (!(await readIntegrationSettings(org.orgId)).googleSyncEnabled) {
-    return json({ error: "SYNC_DISABLED" }, 403)
+  // Calendar is queued onto the generic sync (durable, retried, resumable).
+  const calendar = await googleCalendarConnector.connection(connection.id)
+  if (calendar) await syncConnection(googleCalendarConnector, calendar)
+  if (hasGoogleCapability(connection.scopes, "gmail.metadata")) {
+    await syncGmail(connection.id)
+    await db
+      .update(googleConnection)
+      .set({ lastSyncAt: new Date(), lastError: null })
+      .where(eq(googleConnection.id, connection.id))
   }
-  await syncGoogleConnection(connection.id)
-  return json({ ok: true })
 }
 
 type CalendarEvent = {
@@ -464,8 +463,8 @@ type CalendarEvent = {
 /**
  * The org-local concept synced Calendar events mirror into, so the generic
  * Calendar/List widgets render them. Typed columns only — never the raw payload
- * or attendee PII. `externalId` (= Google event id) is the unique upsert key;
- * field display names are decorative (everything keys off field ids).
+ * or attendee PII. `externalId` (= Google event id) is the sync's external-id
+ * field; field display names are decorative (everything keys off field ids).
  */
 const EVENT_CONCEPT: ProvisionConceptSpec = {
   name: "Google - Calendar Event",
@@ -497,223 +496,176 @@ const googleScopeOf = (conn: typeof googleConnection.$inferSelect): OrgScope =>
   // guard. That is its own change, not a rider on this one.
   systemScope(conn.orgId, conn.userId)
 
-/** Ensure the org's Event concept exists; reuse the ids stored on the connection
- *  when present (so a later concept/field rename never re-provisions), else
- *  provision once and persist `{ conceptId, fieldMap }` back onto the row. */
-async function ensureEventConcept(
-  conn: typeof googleConnection.$inferSelect,
-): Promise<ProvisionedConcept> {
-  if (conn.conceptId && conn.fieldMap && Object.keys(conn.fieldMap).length > 0) {
-    return { conceptId: conn.conceptId, fieldMap: conn.fieldMap }
-  }
-  const provisioned = await provisionConcept(googleScopeOf(conn), EVENT_CONCEPT)
-  await db
-    .update(googleConnection)
-    .set({ conceptId: provisioned.conceptId, fieldMap: provisioned.fieldMap })
-    .where(eq(googleConnection.id, conn.id))
-  return provisioned
+/** A Google event → the generic shape. Google omits empty fields, and an event
+ *  resource is always complete, so an absent value means "cleared" (null). */
+const eventToExternal = (event: CalendarEvent): ExternalRecord => ({
+  externalId: event.id,
+  updatedAt: event.updated ? new Date(event.updated) : null,
+  values: {
+    externalId: event.id,
+    title: event.summary || null,
+    startsAt: event.start?.dateTime ?? event.start?.date ?? null,
+    endsAt: event.end?.dateTime ?? event.end?.date ?? null,
+    location: event.location || null,
+  },
+})
+
+type GoogleConn = typeof googleConnection.$inferSelect
+
+const CALENDAR_ID = "primary"
+/** How far back a windowed (full / token-expired) listing reaches. */
+const CALENDAR_BACKFILL_MS = 365 * 24 * 60 * 60 * 1000
+
+/** Within-run page state. `windowed` = listing by `timeMin` instead of the
+ *  syncToken (a full run, or the token expired mid-flight). */
+type EventsPage = { readonly pageToken: string; readonly windowed: boolean }
+
+const calendarSyncable = (row: GoogleConn) =>
+  row.status === "connected" && hasGoogleCapability(row.scopes, "calendar")
+
+const listEvents = (
+  conn: GoogleConn,
+  opts: { readonly syncToken: string | null; readonly pageToken: string | null },
+) => {
+  const u = new URL(`${GOOGLE_API}/calendar/v3/calendars/${encodeURIComponent(CALENDAR_ID)}/events`)
+  u.searchParams.set("singleEvents", "true")
+  u.searchParams.set("showDeleted", "true")
+  u.searchParams.set("maxResults", "250")
+  if (opts.syncToken) u.searchParams.set("syncToken", opts.syncToken)
+  else u.searchParams.set("timeMin", new Date(Date.now() - CALENDAR_BACKFILL_MS).toISOString())
+  if (opts.pageToken) u.searchParams.set("pageToken", opts.pageToken)
+  return googleRequest<{
+    items?: CalendarEvent[]
+    nextPageToken?: string
+    nextSyncToken?: string
+  }>(conn.id, u.toString())
 }
 
-/** Map a Google event to a record version patch keyed by field id — typed columns
- *  only, never the raw payload or attendees (PII minimization). */
-const eventFieldsFor = (
-  event: CalendarEvent,
-  fieldMap: Record<string, string>,
-): Record<string, unknown> => {
-  const out: Record<string, unknown> = {}
-  const set = (key: string, value: unknown) => {
-    const id = fieldMap[key]
-    if (id && value !== undefined && value !== null && value !== "") out[id] = value
-  }
-  set("externalId", event.id)
-  set("title", event.summary)
-  set("startsAt", event.start?.dateTime ?? event.start?.date)
-  set("endsAt", event.end?.dateTime ?? event.end?.date)
-  set("location", event.location)
-  return out
-}
-
-/** Mirror this connection's already-synced calendar events into the org's Event
- *  concept (idempotent, keyed by event id). Reads stored event rows only — the
- *  same backfill `mirrorGmailThreads` does. Projecting inline per fetched event
- *  only covered events seen during that sync; events stored before the concept
- *  projection existed (or banked behind a `syncToken`) were never re-fetched, so
- *  the concept stayed empty. Mirroring from the stored table closes that gap.
- *  Skips cancelled/deleted events, and skips events whose projected fields already
- *  match the live record version so an unchanged event doesn't append a redundant
- *  `RecordVersionUpdated` every sync (the event log would otherwise bloat at scale). */
-async function mirrorCalendarEvents(
-  conn: typeof googleConnection.$inferSelect,
-  eventConcept: ProvisionedConcept,
-) {
-  const externalFieldId = eventConcept.fieldMap.externalId
-  if (!externalFieldId) return
-  const rows = await pool.query<{ google_event_id: string; raw: CalendarEvent }>(
-    `SELECT google_event_id, raw FROM google_calendar_event
-       WHERE connection_id = $1 AND deleted_at IS NULL AND status IS DISTINCT FROM 'cancelled'`,
-    [conn.id],
-  )
-  // Current projected state keyed by external id, so an unchanged event is skipped.
-  const live = await pool.query<{ ext: string; state: Record<string, unknown> }>(
-    `SELECT state->>$2 AS ext, state FROM record_versions
-       WHERE org_id = $1 AND concept_id = $3 AND archived_at IS NULL
-         AND version_status = 'published'`,
-    [conn.orgId, externalFieldId, eventConcept.conceptId],
-  )
-  const stateByExt = new Map(live.rows.map((r) => [r.ext, r.state]))
-  for (const row of rows.rows) {
-    if (!row.google_event_id) continue
-    const fields = eventFieldsFor(row.raw, eventConcept.fieldMap)
-    const current = stateByExt.get(row.google_event_id)
-    if (current && Object.entries(fields).every(([k, v]) => current[k] === v)) continue
-    await upsertRecordVersionByExternalId(googleScopeOf(conn), {
-      conceptId: eventConcept.conceptId,
-      externalFieldId,
-      externalValue: row.google_event_id,
-      fields,
-    })
-  }
-}
-
-async function syncCalendar(connectionId: string, calendarId = "primary") {
-  const [connection] = await db
-    .select()
-    .from(googleConnection)
-    .where(eq(googleConnection.id, connectionId))
-    .limit(1)
-  if (!connection) return
-  const eventConcept = await ensureEventConcept(connection)
-  const [sync] = await db
-    .select()
-    .from(googleCalendarSync)
-    .where(
-      and(
-        eq(googleCalendarSync.connectionId, connectionId),
-        eq(googleCalendarSync.calendarId, calendarId),
-      ),
-    )
-    .limit(1)
-  let syncToken = sync?.syncToken ?? null
-  const fetchPage = async (pageToken?: string) => {
-    const u = new URL(
-      `${GOOGLE_API}/calendar/v3/calendars/${encodeURIComponent(calendarId)}/events`,
-    )
-    u.searchParams.set("singleEvents", "true")
-    u.searchParams.set("showDeleted", "true")
-    u.searchParams.set("maxResults", "250")
-    if (syncToken) u.searchParams.set("syncToken", syncToken)
-    else
-      u.searchParams.set("timeMin", new Date(Date.now() - 365 * 24 * 60 * 60 * 1000).toISOString())
-    if (pageToken) u.searchParams.set("pageToken", pageToken)
-    return googleRequest<{
-      items?: CalendarEvent[]
-      nextPageToken?: string
-      nextSyncToken?: string
-    }>(connectionId, u.toString())
-  }
-  let pageToken: string | undefined
-  try {
-    do {
-      const page = await fetchPage(pageToken)
-      for (const event of page.items ?? []) {
-        await upsertCalendarEvent(connection, calendarId, event)
-      }
-      pageToken = page.nextPageToken
-      if (page.nextSyncToken) syncToken = page.nextSyncToken
-    } while (pageToken)
-    // Project from the stored table (not just this sync's fetched delta) so a
-    // valid syncToken — which never re-fetches past events — can't leave the
-    // concept empty. Idempotent and skips unchanged events.
-    await mirrorCalendarEvents(connection, eventConcept)
-    await db
-      .insert(googleCalendarSync)
-      .values({ connectionId, calendarId, syncToken, lastSyncedAt: new Date() })
-      .onConflictDoUpdate({
-        target: [googleCalendarSync.connectionId, googleCalendarSync.calendarId],
-        set: { syncToken, lastSyncedAt: new Date(), lastError: null },
-      })
-    await audit({
-      orgId: connection.orgId,
-      userId: connection.userId,
-      connectionId,
-      action: "calendar.sync",
-    })
-  } catch (error) {
-    if ((error as Error & { status?: number }).status === 410 && syncToken) {
-      await db
-        .update(googleCalendarSync)
-        .set({ syncToken: null })
-        .where(eq(googleCalendarSync.connectionId, connectionId))
-      await syncCalendar(connectionId, calendarId)
-      return
-    }
-    await db
-      .insert(googleCalendarSync)
-      // Sanitized: `lastError` reaches the client via `…/status`.
-      .values({ connectionId, calendarId, lastError: publicConnectorError(error) })
-      .onConflictDoUpdate({
-        target: [googleCalendarSync.connectionId, googleCalendarSync.calendarId],
-        set: { lastError: publicConnectorError(error) },
-      })
-    throw error
-  }
-}
-
-async function upsertCalendarEvent(
-  connection: typeof googleConnection.$inferSelect,
-  calendarId: string,
-  event: CalendarEvent,
-) {
-  const allDay = Boolean(event.start?.date && !event.start.dateTime)
-  const startAt = event.start?.dateTime ?? event.start?.date
-  const endAt = event.end?.dateTime ?? event.end?.date
-  const deletedAt = event.status === "cancelled" ? new Date() : null
-  await db
-    .insert(googleCalendarEvent)
-    .values({
-      connectionId: connection.id,
-      orgId: connection.orgId,
-      userId: connection.userId,
-      calendarId,
-      googleEventId: event.id,
-      etag: event.etag ?? null,
-      status: event.status ?? null,
-      summary: event.summary ?? null,
-      description: event.description ?? null,
-      location: event.location ?? null,
-      htmlLink: event.htmlLink ?? null,
-      startAt: startAt ? new Date(startAt) : null,
-      endAt: endAt ? new Date(endAt) : null,
-      allDay,
-      attendees: event.attendees ?? [],
-      raw: event,
-      googleUpdatedAt: event.updated ? new Date(event.updated) : null,
-      deletedAt,
-      syncedAt: new Date(),
-    })
-    .onConflictDoUpdate({
-      target: [
-        googleCalendarEvent.connectionId,
-        googleCalendarEvent.calendarId,
-        googleCalendarEvent.googleEventId,
-      ],
-      set: {
-        etag: event.etag ?? null,
-        status: event.status ?? null,
-        summary: event.summary ?? null,
-        description: event.description ?? null,
-        location: event.location ?? null,
-        htmlLink: event.htmlLink ?? null,
-        startAt: startAt ? new Date(startAt) : null,
-        endAt: endAt ? new Date(endAt) : null,
-        allDay,
-        attendees: event.attendees ?? [],
-        raw: event,
-        googleUpdatedAt: event.updated ? new Date(event.updated) : null,
-        deletedAt,
-        syncedAt: new Date(),
+/**
+ * Google Calendar (primary calendar) → the "Google - Calendar Event" concept.
+ * Per member: every member connects their own calendar; a meeting several of
+ * them attend is one record, held by each of their bindings.
+ *
+ * Deletions come from the feed (`showDeleted` → `status: "cancelled"`), so a
+ * full run may be windowed to the last year without archiving older events.
+ * Push notifications carry no event id — they queue an incremental pull.
+ */
+export const googleCalendarConnector: Connector<GoogleConn> = {
+  id: "google.calendar",
+  label: "Google Calendar",
+  connection: async (id) => {
+    const [row] = await db.select().from(googleConnection).where(eq(googleConnection.id, id))
+    return row && calendarSyncable(row) ? row : null
+  },
+  activeConnections: async () => {
+    const rows = await db
+      .select()
+      .from(googleConnection)
+      .where(eq(googleConnection.status, "connected"))
+    return rows.filter(calendarSyncable)
+  },
+  ref: (conn) => ({ id: conn.id, orgId: conn.orgId, userId: conn.userId }),
+  sync: {
+    // The syncToken feed is authoritative; a periodic re-list only re-anchors it.
+    fullEveryMs: 7 * 24 * 60 * 60 * 1000,
+    objects: [
+      {
+        type: "event",
+        concept: EVENT_CONCEPT,
+        externalIdKey: "externalId",
+        deletions: "feed",
+        pull: async (conn, { since, page }) => {
+          const state = page as EventsPage | null
+          let windowed = state?.windowed ?? typeof since !== "string"
+          const tokenFor = () => (windowed ? null : (since as string))
+          let data: Awaited<ReturnType<typeof listEvents>>
+          try {
+            data = await listEvents(conn, {
+              syncToken: tokenFor(),
+              pageToken: state?.pageToken ?? null,
+            })
+          } catch (e) {
+            // 410 = the syncToken expired: re-list the window from the top.
+            // Re-applying what this run already applied is a no-op.
+            if (statusOf(e) !== 410 || windowed) throw e
+            windowed = true
+            data = await listEvents(conn, { syncToken: null, pageToken: null })
+          }
+          const items = (data.items ?? []).filter((e) => e?.id)
+          return {
+            records: items.filter((e) => e.status !== "cancelled").map(eventToExternal),
+            deletedIds: items.filter((e) => e.status === "cancelled").map((e) => e.id),
+            nextPage: data.nextPageToken
+              ? ({ pageToken: data.nextPageToken, windowed } satisfies EventsPage)
+              : null,
+            nextSince: data.nextSyncToken ?? (windowed ? null : since),
+          }
+        },
+        fetchOne: async (conn, externalId) => {
+          try {
+            const event = await googleRequest<CalendarEvent>(
+              conn.id,
+              `${GOOGLE_API}/calendar/v3/calendars/${encodeURIComponent(CALENDAR_ID)}/events/${encodeURIComponent(externalId)}`,
+            )
+            return event?.id && event.status !== "cancelled" ? eventToExternal(event) : null
+          } catch (e) {
+            const status = statusOf(e)
+            if (status === 404 || status === 410) return null
+            throw e
+          }
+        },
       },
-    })
+    ],
+  },
+  webhook: {
+    /**
+     * Calendar push (Google → us): headers only, no body, no event id. The
+     * per-channel token we registered with the watch is the authenticator.
+     */
+    receive: async (req) => {
+      const channelId = req.headers.get("x-goog-channel-id")
+      const channelToken = req.headers.get("x-goog-channel-token")
+      const messageNumber = req.headers.get("x-goog-message-number")
+      const state = req.headers.get("x-goog-resource-state")
+      if (!channelId || !messageNumber)
+        return webhookRejected("google", req, "BAD_CALENDAR_PUSH", 400)
+      const [sync] = await db
+        .select()
+        .from(googleCalendarSync)
+        .where(eq(googleCalendarSync.watchChannelId, channelId))
+        .limit(1)
+      if (!sync?.watchToken || !channelToken || !secretMatches(channelToken, sync.watchToken))
+        return webhookRejected("google", req, "BAD_CHANNEL", 403)
+      // "sync" is the handshake right after the watch is created — nothing changed.
+      if (state === "sync") return json({ ok: true })
+      const conn = await googleCalendarConnector.connection(sync.connectionId)
+      // Disconnected / sync off: 200 so Google keeps the channel; nothing to do.
+      if (!conn) return json({ ok: true })
+      return {
+        conn,
+        dedupeKey: `calendar:${channelId}:${messageNumber}`,
+        changes: [{ objectType: "event" }],
+        summary: { state },
+      }
+    },
+  },
+}
+
+registerConnector(googleCalendarConnector)
+
+export const handleCalendarPush = (req: Request) => receiveWebhook(googleCalendarConnector, req)
+
+/** Mirror an event a write-back just returned, without waiting for the push. */
+const mirrorEvent = async (connectionId: string, event: CalendarEvent) => {
+  const conn = await googleCalendarConnector.connection(connectionId)
+  if (!conn || !event?.id) return
+  const object = googleCalendarConnector.sync!.objects[0]!
+  const binding = await ensureBinding(googleCalendarConnector, conn, object)
+  // Off, or left out of its Records: the sync isn't ours to update.
+  if (!isLive(binding) || !(await inScope(binding, [event.id])).has(event.id)) return
+  const ref = googleCalendarConnector.ref(conn)
+  if (event.status === "cancelled") await applyRemoteDeletion(binding, ref, event.id)
+  else await applyRemote(binding, ref, eventToExternal(event))
 }
 
 type GmailMessage = {
@@ -1068,22 +1020,6 @@ function extractBody(msg: GmailMessage, mimeType: string): string | null {
   return null
 }
 
-export async function listGoogleCalendar(req: Request) {
-  const org = await resolveOrg(req)
-  if (!org.ok) return json({ error: org.code }, org.status)
-  const rows = await pool.query(
-    `SELECT e.google_event_id AS id, e.summary, e.description, e.location, e.start_at, e.end_at,
-            e.all_day, e.attendees, e.html_link, e.status, e.deleted_at
-       FROM google_calendar_event e
-       JOIN google_connection c ON c.id = e.connection_id
-      WHERE c.org_id = $1 AND c.user_id = $2 AND c.status = 'connected' AND e.deleted_at IS NULL
-      ORDER BY e.start_at NULLS LAST
-      LIMIT 200`,
-    [org.orgId, org.actor],
-  )
-  return json({ events: rows.rows })
-}
-
 export async function listGoogleThreads(req: Request) {
   const org = await resolveOrg(req)
   if (!org.ok) return json({ error: org.code }, org.status)
@@ -1200,7 +1136,7 @@ export async function upsertGoogleCalendarEvent(req: Request, eventId?: string) 
     method: eventId ? "PATCH" : "POST",
     body: JSON.stringify(body),
   })
-  await upsertCalendarEvent(connection, "primary", event)
+  await mirrorEvent(connection.id, event)
   await audit({
     orgId: org.orgId,
     userId: org.actor,
@@ -1247,46 +1183,8 @@ export async function handleGmailPush(req: Request) {
   const email = decoded?.emailAddress
   if (typeof email !== "string") return json({ error: "BAD_GMAIL_PUSH" }, 400)
   const rows = await db.select().from(googleConnection).where(eq(googleConnection.email, email))
-  // Per row, not once: one address can be connected in several orgs, and each
-  // org's toggle is its own. KNOWN GAP — `markNotification` above burns the
-  // dedupe key before any org is known, so a push arriving while an org has sync
-  // off is dropped rather than replayed on re-enable. The notification is a ping,
-  // not the data; the next push or a manual sync picks the mail up.
-  for (const row of rows) {
-    if (!(await readIntegrationSettings(row.orgId)).googleSyncEnabled) continue
-    await syncGmail(row.id).catch(() => undefined)
-  }
-  return json({ ok: true })
-}
-
-export async function handleCalendarPush(req: Request) {
-  const channelId = req.headers.get("x-goog-channel-id")
-  const channelToken = req.headers.get("x-goog-channel-token")
-  const messageNumber = req.headers.get("x-goog-message-number")
-  const state = req.headers.get("x-goog-resource-state")
-  if (!channelId || !messageNumber) return webhookRejected("google", req, "BAD_CALENDAR_PUSH", 400)
-  const key = `calendar:${channelId}:${messageNumber}`
-  if (!(await markNotification(key, "calendar"))) return json({ ok: true })
-  const [sync] = await db
-    .select()
-    .from(googleCalendarSync)
-    .where(eq(googleCalendarSync.watchChannelId, channelId))
-    .limit(1)
-  if (!sync || sync.watchToken !== channelToken)
-    return webhookRejected("google", req, "BAD_CHANNEL", 403)
-  if (state !== "sync") {
-    // The sync row carries only `connectionId`, so the org costs one lookup —
-    // taken after the channel-token check so a disabled org still 403s a forged
-    // channel, and only on real notifications (never the initial "sync" ping).
-    const [conn] = await db
-      .select({ orgId: googleConnection.orgId })
-      .from(googleConnection)
-      .where(eq(googleConnection.id, sync.connectionId))
-      .limit(1)
-    if (conn && (await readIntegrationSettings(conn.orgId)).googleSyncEnabled) {
-      await syncCalendar(sync.connectionId, sync.calendarId).catch(() => undefined)
-    }
-  }
+  // Per row: one address can be connected in several orgs.
+  for (const row of rows) await syncGmail(row.id).catch(() => undefined)
   return json({ ok: true })
 }
 

@@ -276,11 +276,9 @@ const authConfigError = (code?: string, message?: string): string => {
  * a control the org hasn't overridden.
  */
 export interface IntegrationSettings {
-  readonly googleSyncEnabled: boolean
   readonly googleWatchEnabled: boolean
   readonly slackSyncEnabled: boolean
   readonly posthogSyncEnabled: boolean
-  readonly linearSyncEnabled: boolean
   readonly apolloEnrichCacheEnabled: boolean
   readonly apolloEnrichCacheTtlDays: number
   readonly analyticsCacheTtlMs: number
@@ -327,6 +325,156 @@ const syncError = async (res: Response, name: string): Promise<Error> => {
   )
 }
 
+/** One synced object of one connection (see server/integrations/syncRoutes.ts). */
+export interface SyncBinding {
+  readonly id: string
+  readonly connector: string
+  readonly connectorLabel: string
+  readonly objectType: string
+  readonly conceptId: string | null
+  readonly conceptName: string | null
+  readonly mode: "one_way" | "two_way"
+  readonly canTwoWay: boolean
+  /** Off until someone enables it — nothing is imported before. */
+  readonly enabled: boolean
+  /** The caller's own connection (each member's Google calendar is theirs). */
+  readonly mine: boolean
+  readonly ownerName: string | null
+  readonly lastSyncAt: string | null
+  readonly lastFullSyncAt: string | null
+  readonly lastError: string | null
+  readonly pendingRecords: number
+  readonly openConflicts: number
+}
+
+/** A field both sides changed (or an edit to an object deleted upstream). */
+export interface SyncConflict {
+  readonly id: string
+  readonly recordId: string
+  readonly kind: "field" | "deleted"
+  readonly fieldId: string | null
+  readonly localValue: unknown
+  readonly remoteValue: unknown
+  readonly baseValue: unknown
+  readonly createdAt: string
+  readonly connector: string
+  readonly conceptId: string | null
+  readonly conceptName: string | null
+  readonly fieldName: string | null
+  readonly recordTitle: string | null
+}
+
+/** Where a synced object lands (server/integrations/mapping.ts). */
+export interface SyncMapping {
+  readonly bindingId: string
+  readonly connectorLabel: string
+  readonly objectType: string
+  readonly defaultConceptName: string
+  /** null = the connector's own concept. */
+  readonly conceptId: string | null
+  readonly fieldMap: Readonly<Record<string, string>>
+  readonly matchKey: string | null
+  /** false until someone chose where this object is imported (nothing syncs before). */
+  readonly configured: boolean
+  readonly source: ReadonlyArray<{
+    readonly key: string
+    readonly name: string
+    readonly kind: string
+    readonly writable: boolean
+  }>
+  readonly concepts: ReadonlyArray<{
+    readonly id: string
+    readonly name: string
+    readonly fields: ReadonlyArray<{
+      readonly id: string
+      readonly name: string
+      readonly kind: string
+      readonly accepts: ReadonlyArray<string>
+      readonly required: boolean
+    }>
+  }>
+}
+
+export interface SyncMappingInput {
+  readonly conceptId: string | null
+  readonly fieldMap: Readonly<Record<string, string>>
+  readonly matchKey: string | null
+}
+
+export interface FailedSyncJob {
+  readonly id: number
+  readonly kind: string
+  readonly payload: unknown
+  readonly attempts: number
+  readonly lastError: string | null
+  readonly finishedAt: string | null
+}
+
+export interface RecordSyncState {
+  readonly pendingFieldIds: ReadonlyArray<string>
+  readonly pendingCreate: boolean
+  readonly conflicts: ReadonlyArray<SyncConflict>
+  /** The integrations this record is synced from right now. */
+  readonly syncedFrom: ReadonlyArray<{
+    readonly bindingId: string
+    readonly connector: string
+    readonly connectorLabel: string
+    readonly objectType: string
+  }>
+}
+
+/** Which remote objects a synced object brings in (server/integrations/scope.ts). */
+export interface SyncScope {
+  readonly mode: "all" | "selected"
+  readonly canBrowse: boolean
+  readonly imported: number
+  readonly picks: ReadonlyArray<{
+    readonly externalId: string
+    readonly label: string
+    readonly included: boolean
+    readonly linked: boolean
+  }>
+}
+
+export interface SyncRemoteItem {
+  readonly externalId: string
+  readonly label: string
+  readonly detail: string | null
+  readonly updatedAt: string | null
+  readonly linked: boolean
+  /** true included, false excluded, null no pick. */
+  readonly pick: boolean | null
+}
+
+export interface SyncPickChange {
+  readonly externalId: string
+  readonly label?: string | null
+  readonly state: "include" | "exclude" | "clear"
+}
+
+export interface SyncPreviewRow {
+  readonly externalId: string
+  readonly label: string
+  readonly values: ReadonlyArray<{ readonly field: string; readonly value: unknown }>
+  readonly linked: boolean
+  readonly matches: string | null
+}
+
+const syncFetch = async <T>(path: string, init?: RequestInit): Promise<T> => {
+  const res = await fetch(`/api/integrations/sync/${path}`, {
+    ...init,
+    headers: init?.body ? { "content-type": "application/json" } : undefined,
+  })
+  if (!res.ok) {
+    const body = (await res.json().catch(() => null)) as { error?: string; detail?: unknown } | null
+    throw Object.assign(new Error(body?.error ?? `Sync request failed (${res.status})`), {
+      code: body?.error ?? null,
+      detail: body?.detail ?? null,
+    })
+  }
+  return (await res.json()) as T
+}
+
 export interface GoogleStatus {
   /** Server-side OAuth credentials present — false means the integration is disabled. */
   readonly configured: boolean
@@ -336,19 +484,6 @@ export interface GoogleStatus {
   readonly lastSyncAt?: string | null
   readonly lastError?: string | null
   readonly calendarWatchExpiresAt?: string | null
-}
-
-export interface GoogleCalendarEvent {
-  readonly id: string
-  readonly summary: string | null
-  readonly description: string | null
-  readonly location: string | null
-  readonly start_at: string | null
-  readonly end_at: string | null
-  readonly all_day: boolean
-  readonly attendees: unknown
-  readonly html_link: string | null
-  readonly status: string | null
 }
 
 export interface GoogleThread {
@@ -465,24 +600,27 @@ export interface LinearStatus {
   readonly webhookConfigured?: boolean
 }
 
+export interface ZeroStatus {
+  readonly configured: boolean
+  readonly connected: boolean
+  readonly workspaceName?: string | null
+  readonly lastSyncAt?: string | null
+  readonly lastError?: string | null
+}
+
+/** Thrown by `connectZero` when the key sees several workspaces: pick one. */
+export class ZeroWorkspaceChoice extends Error {
+  readonly workspaces: ReadonlyArray<{ id: string; name: string }>
+  constructor(workspaces: ReadonlyArray<{ id: string; name: string }>) {
+    super("Pick the Zero workspace to sync")
+    this.workspaces = workspaces
+  }
+}
+
 export interface LinearConnectInput {
   readonly apiKey: string
   /** Optional Linear webhook signing secret (enables the inbound receiver). */
   readonly webhookSecret?: string
-}
-
-export interface LinearIssue {
-  readonly linear_id: string
-  readonly identifier: string | null
-  readonly title: string | null
-  readonly state: string | null
-  readonly state_type: string | null
-  readonly assignee_name: string | null
-  readonly team_key: string | null
-  readonly priority: number | null
-  readonly url: string | null
-  readonly updated_at: string | null
-  readonly synced_at: string | null
 }
 
 export interface SlackStatus {
@@ -1002,6 +1140,59 @@ export const api = {
     }
   },
   // ── Integration settings (per-org toggles) ──────────────────────────────────
+  listSyncBindings: async (): Promise<ReadonlyArray<SyncBinding>> =>
+    (await syncFetch<{ bindings: ReadonlyArray<SyncBinding> }>("bindings")).bindings,
+  setSyncMode: (id: string, mode: SyncBinding["mode"]): Promise<unknown> =>
+    syncFetch(`bindings/${id}/mode`, { method: "POST", body: JSON.stringify({ mode }) }),
+  setSyncEnabled: (id: string, enabled: boolean): Promise<unknown> =>
+    syncFetch(`bindings/${id}/enabled`, { method: "PUT", body: JSON.stringify({ enabled }) }),
+  syncBindingNow: (id: string): Promise<unknown> =>
+    syncFetch(`bindings/${id}/sync`, { method: "POST" }),
+  listSyncConflicts: async (): Promise<ReadonlyArray<SyncConflict>> =>
+    (await syncFetch<{ conflicts: ReadonlyArray<SyncConflict> }>("conflicts")).conflicts,
+  resolveSyncConflict: (id: string, keep: "local" | "remote"): Promise<unknown> =>
+    syncFetch(`conflicts/${id}/resolve`, { method: "POST", body: JSON.stringify({ keep }) }),
+  listFailedSyncJobs: async (): Promise<ReadonlyArray<FailedSyncJob>> =>
+    (await syncFetch<{ jobs: ReadonlyArray<FailedSyncJob> }>("jobs")).jobs,
+  getSyncMapping: (id: string): Promise<SyncMapping> =>
+    syncFetch<SyncMapping>(`bindings/${id}/mapping`),
+  saveSyncMapping: (id: string, input: SyncMappingInput): Promise<unknown> =>
+    syncFetch(`bindings/${id}/mapping`, { method: "PUT", body: JSON.stringify(input) }),
+  retrySyncJob: (id: number): Promise<unknown> => syncFetch(`jobs/${id}/retry`, { method: "POST" }),
+  getRecordSyncState: (recordId: string): Promise<RecordSyncState> =>
+    syncFetch<RecordSyncState>(`records/${recordId}`),
+  stopSyncingRecord: (recordId: string): Promise<unknown> =>
+    syncFetch(`records/${recordId}/stop`, { method: "POST" }),
+  previewSyncMapping: async (
+    id: string,
+    input: SyncMappingInput,
+  ): Promise<ReadonlyArray<SyncPreviewRow>> =>
+    (
+      await syncFetch<{ rows: ReadonlyArray<SyncPreviewRow> }>(`bindings/${id}/preview`, {
+        method: "POST",
+        body: JSON.stringify(input),
+      })
+    ).rows,
+  getSyncScope: (id: string): Promise<SyncScope> => syncFetch<SyncScope>(`bindings/${id}/scope`),
+  setSyncScopeMode: (id: string, mode: SyncScope["mode"]): Promise<unknown> =>
+    syncFetch(`bindings/${id}/scope`, { method: "PUT", body: JSON.stringify({ mode }) }),
+  browseSyncRemote: (
+    id: string,
+    q: { readonly search?: string; readonly page?: string | null },
+  ): Promise<{ items: ReadonlyArray<SyncRemoteItem>; nextPage: string | null }> => {
+    const params = new URLSearchParams()
+    if (q.search?.trim()) params.set("search", q.search.trim())
+    if (q.page) params.set("page", q.page)
+    const qs = params.toString()
+    return syncFetch(`bindings/${id}/remote${qs ? `?${qs}` : ""}`)
+  },
+  setSyncPicks: (
+    id: string,
+    picks: ReadonlyArray<SyncPickChange>,
+  ): Promise<{ fetched: number; released: number }> =>
+    syncFetch(`bindings/${id}/picks`, { method: "POST", body: JSON.stringify({ picks }) }),
+  includeNextSync: (id: string, count: number): Promise<{ added: number }> =>
+    syncFetch(`bindings/${id}/picks/next`, { method: "POST", body: JSON.stringify({ count }) }),
   getIntegrationSettings: async (): Promise<IntegrationSettingsPayload> => {
     const res = await fetch("/api/integrations/settings")
     if (!res.ok) throw new Error("Failed to load integration settings")
@@ -1032,16 +1223,7 @@ export const api = {
     const res = await fetch("/api/integrations/google/disconnect", { method: "POST" })
     if (!res.ok) throw new Error("Failed to disconnect Google")
   },
-  syncGoogle: async (): Promise<void> => {
-    const res = await fetch("/api/integrations/google/sync", { method: "POST" })
-    if (!res.ok) throw await syncError(res, "Google")
-  },
-  listGoogleCalendarEvents: async (): Promise<ReadonlyArray<GoogleCalendarEvent>> => {
-    const res = await fetch("/api/integrations/google/calendar")
-    if (!res.ok) throw new Error("Failed to load Google Calendar")
-    const body = (await res.json()) as { events: ReadonlyArray<GoogleCalendarEvent> }
-    return body.events
-  },
+
   listGoogleThreads: async (): Promise<ReadonlyArray<GoogleThread>> => {
     const res = await fetch("/api/integrations/google/gmail/threads")
     if (!res.ok) throw new Error("Failed to load Gmail threads")
@@ -1151,42 +1333,36 @@ export const api = {
     const res = await fetch("/api/integrations/linear/disconnect", { method: "POST" })
     if (!res.ok) throw new Error("Failed to disconnect Linear")
   },
-  syncLinear: async (): Promise<void> => {
-    const res = await fetch("/api/integrations/linear/sync", { method: "POST" })
-    if (!res.ok) throw await syncError(res, "Linear")
+
+  // ── Zero integration ─────────────────────────────────────────────────────────
+  getZeroStatus: async (): Promise<ZeroStatus> => {
+    const res = await fetch("/api/integrations/zero/status")
+    if (!res.ok) throw new Error("Failed to load Zero status")
+    return (await res.json()) as ZeroStatus
   },
-  listLinearIssues: async (): Promise<ReadonlyArray<LinearIssue>> => {
-    const res = await fetch("/api/integrations/linear/issues")
-    if (!res.ok) throw new Error("Failed to load Linear issues")
-    const body = (await res.json()) as { issues: ReadonlyArray<LinearIssue> }
-    return body.issues
-  },
-  updateLinearIssue: async (
-    issueId: string,
-    input: Record<string, unknown>,
-  ): Promise<{ issue: LinearIssue | null }> => {
-    const res = await fetch(`/api/integrations/linear/issues/${encodeURIComponent(issueId)}`, {
+  connectZero: async (input: { apiKey: string; workspaceId?: string }): Promise<ZeroStatus> => {
+    const res = await fetch("/api/integrations/zero/connect", {
       method: "POST",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify({ input }),
+      body: JSON.stringify(input),
     })
     if (!res.ok) {
-      const body = (await res.json().catch(() => null)) as { error?: string } | null
-      throw new Error(body?.error ?? "Failed to update Linear issue")
+      const body = (await res.json().catch(() => null)) as {
+        error?: string
+        detail?: string
+        workspaces?: ReadonlyArray<{ id: string; name: string }>
+      } | null
+      if (body?.error === "WORKSPACE_REQUIRED" && body.workspaces)
+        throw new ZeroWorkspaceChoice(body.workspaces)
+      throw new Error(body?.detail ?? body?.error ?? "Failed to connect Zero")
     }
-    return (await res.json()) as { issue: LinearIssue | null }
+    return (await res.json()) as ZeroStatus
   },
-  closeLinearIssue: async (issueId: string): Promise<{ issue: LinearIssue | null }> => {
-    const res = await fetch(
-      `/api/integrations/linear/issues/${encodeURIComponent(issueId)}/close`,
-      { method: "POST" },
-    )
-    if (!res.ok) {
-      const body = (await res.json().catch(() => null)) as { error?: string } | null
-      throw new Error(body?.error ?? "Failed to close Linear issue")
-    }
-    return (await res.json()) as { issue: LinearIssue | null }
+  disconnectZero: async (): Promise<void> => {
+    const res = await fetch("/api/integrations/zero/disconnect", { method: "POST" })
+    if (!res.ok) throw new Error("Failed to disconnect Zero")
   },
+
   // ── Slack integration ────────────────────────────────────────────────────────
   getSlackStatus: async (): Promise<SlackStatus> => {
     const res = await fetch("/api/integrations/slack/status")

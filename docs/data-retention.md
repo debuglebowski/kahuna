@@ -18,6 +18,7 @@ disables that rule.
 | Mirror data and sync cursors of disconnected integrations | 30 | `RETENTION_DISCONNECTED_DAYS` | `disconnected_at` |
 | Webhook and notification dedupe rows | 30 | `RETENTION_DEDUPE_DAYS` | receipt |
 | Finished Clay jobs (`done` / `error`) | 90 | `RETENTION_CLAY_JOB_DAYS` | `pushed_at` |
+| Completed background jobs (`jobs`, status `done`; `dead` ones are kept) | 7 | `RETENTION_JOBS_DONE_DAYS` | `finished_at` |
 
 `RETENTION_TICK_INTERVAL_MS` sets how often the job runs (default one day).
 
@@ -82,8 +83,10 @@ env vars to match their policy.
 ## Deleted file bytes
 
 Every path that drops file bytes (file, version, widget bucket, record, staged
-upload, org deletion) queues the blob keys in `blob_deletions` in the same
-transaction, deletes them right after commit, and leaves any failure queued. This
-job retries the queue each run until the store confirms, so a committed delete
-never silently leaves bytes behind. Version names and notes stay in the event log
+upload, org deletion) queues each blob key as a `blob.delete` job in the durable
+`jobs` queue in the same transaction, deletes it right after commit, and leaves
+any failure queued. The job worker (every `JOB_TICK_INTERVAL_MS`, default 5s)
+retries with backoff until the store confirms, so a committed delete never
+silently leaves bytes behind; after ~a day of failures the job is marked `dead`
+and kept, visible, for an operator. Version names and notes stay in the event log
 like other file events.

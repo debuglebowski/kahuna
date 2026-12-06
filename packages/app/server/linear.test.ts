@@ -1,18 +1,27 @@
 import { createHmac, randomUUID } from "node:crypto"
-import { and, eq } from "drizzle-orm"
+import { eq } from "drizzle-orm"
 import { afterEach, beforeEach, describe, expect, it } from "vitest"
-import { linearConnection, linearIssue } from "#db"
+import { linearConnection } from "#db"
 import { auth } from "./auth"
 import { db, pool } from "./db"
 import { decryptToken, encryptToken } from "./integrations/crypto"
 import {
+  type Binding,
+  enqueuePull,
+  ensureBinding,
+  FETCH_JOB,
+  runFetch,
+  runPull,
+} from "./integrations/sync"
+import { enabledBinding } from "./integrations/testSupport"
+import {
   closeLinearIssue,
   connectLinear,
   handleLinearWebhook,
+  linearConnector,
   linearGraphQL,
   linearStatus,
   setLinearFetchForTest,
-  syncLinearConnection,
   updateLinearIssue,
 } from "./linear"
 import { createUserDirect } from "./provision"
@@ -68,13 +77,60 @@ const postConnect = (actor: { headers: Headers }, body: unknown) => {
   )
 }
 
+const insertConnection = async (
+  actor: { orgId: string; userId: string },
+  extra: Partial<typeof linearConnection.$inferInsert> = {},
+) => {
+  const [row] = await db
+    .insert(linearConnection)
+    .values({
+      orgId: actor.orgId,
+      userId: actor.userId,
+      token: encryptToken("lin_k"),
+      webhookToken: randomUUID(),
+      ...extra,
+    })
+    .returning()
+  if (!row) throw new Error("missing connection")
+  return row
+}
+
+const issueNode = (id: string, identifier: string, title: string) => ({
+  id,
+  identifier,
+  title,
+  updatedAt: "2026-06-10T00:00:00Z",
+  state: { name: "In Progress", type: "started" },
+  team: { id: "t1", key: "ENG" },
+})
+
+const issueBinding = (connection: typeof linearConnection.$inferSelect) =>
+  enabledBinding(linearConnector, connection, linearConnector.sync!.objects[0]!)
+
+/** Live tickets of a binding, keyed by field KEY (not field id). */
+const ticketStates = async (binding: Binding) => {
+  const r = await pool.query<{ state: Record<string, unknown> }>(
+    `SELECT DISTINCT ON (v.record_id) v.state
+       FROM record_versions v JOIN records rec ON rec.id = v.record_id
+      WHERE v.concept_id = $1 AND v.archived_at IS NULL AND rec.archived_at IS NULL
+      ORDER BY v.record_id, v.version_seq DESC`,
+    [binding.conceptId],
+  )
+  return r.rows
+    .map(({ state }) =>
+      Object.fromEntries(
+        Object.entries(binding.fieldMap).map(([key, id]) => [key, state[id] ?? null]),
+      ),
+    )
+    .sort((a, b) => String(a.identifier).localeCompare(String(b.identifier)))
+}
+
 describe("Linear integration", () => {
   const oldEnv = { ...process.env }
 
   beforeEach(() => {
     process.env.INTEGRATION_ENCRYPTION_KEY =
       "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
-    process.env.LINEAR_SYNC_ENABLED = "0"
   })
 
   afterEach(() => {
@@ -173,104 +229,6 @@ describe("Linear integration", () => {
     expect(String(payload.webhookUrl)).toContain("token=wh-token")
   })
 
-  it("syncs issues into the mirror table", async () => {
-    const actor = await signUpAndOrg()
-    const [connection] = await db
-      .insert(linearConnection)
-      .values({
-        orgId: actor.orgId,
-        userId: actor.userId,
-        token: encryptToken("lin_k"),
-        webhookToken: randomUUID(),
-      })
-      .returning()
-    if (!connection) throw new Error("missing connection")
-
-    setLinearFetchForTest(async (_input, init) => {
-      const { query } = queryOf(init)
-      if (query.includes("issues(first")) {
-        return okData({
-          issues: {
-            pageInfo: { hasNextPage: false, endCursor: null },
-            nodes: [
-              {
-                id: "issue-1",
-                identifier: "ENG-1",
-                title: "Fix login",
-                url: "https://linear.app/x/issue/ENG-1",
-                priority: 2,
-                updatedAt: "2026-06-10T00:00:00Z",
-                state: { name: "In Progress", type: "started" },
-                assignee: { id: "usr_1", name: "Ada" },
-                team: { id: "team-1", key: "ENG" },
-              },
-            ],
-          },
-        })
-      }
-      return new Response("unexpected", { status: 500 })
-    })
-
-    await syncLinearConnection(connection.id)
-
-    const [issue] = await db
-      .select()
-      .from(linearIssue)
-      .where(eq(linearIssue.linearId, "issue-1"))
-      .limit(1)
-    expect(issue?.identifier).toBe("ENG-1")
-    expect(issue?.title).toBe("Fix login")
-    expect(issue?.state).toBe("In Progress")
-    expect(issue?.stateType).toBe("started")
-    expect(issue?.assigneeName).toBe("Ada")
-    expect(issue?.teamKey).toBe("ENG")
-    expect(issue?.priority).toBe(2)
-
-    const [updated] = await db
-      .select()
-      .from(linearConnection)
-      .where(eq(linearConnection.id, connection.id))
-      .limit(1)
-    expect(updated?.lastSyncAt).toBeTruthy()
-    expect(updated?.lastError).toBeNull()
-  })
-
-  it("upserts an existing issue on re-sync (no duplicate)", async () => {
-    const actor = await signUpAndOrg()
-    const [connection] = await db
-      .insert(linearConnection)
-      .values({
-        orgId: actor.orgId,
-        userId: actor.userId,
-        token: encryptToken("lin_k"),
-        webhookToken: randomUUID(),
-      })
-      .returning()
-    if (!connection) throw new Error("missing connection")
-
-    let title = "First"
-    setLinearFetchForTest(async (_input, init) => {
-      const { query } = queryOf(init)
-      if (query.includes("issues(first")) {
-        return okData({
-          issues: {
-            pageInfo: { hasNextPage: false, endCursor: null },
-            nodes: [{ id: "issue-2", identifier: "ENG-2", title }],
-          },
-        })
-      }
-      return new Response("unexpected", { status: 500 })
-    })
-
-    await syncLinearConnection(connection.id)
-    title = "Renamed"
-    await syncLinearConnection(connection.id)
-
-    const rows = await db.select().from(linearIssue).where(eq(linearIssue.orgId, actor.orgId))
-    expect(rows).toHaveLength(1)
-    expect(rows[0]?.title).toBe("Renamed")
-  })
-
   const webhookRequest = (token: string, secret: string | null, raw: string, sig?: string) => {
     const headers = new Headers({ "content-type": "application/json" })
     const signature = sig ?? (secret ? createHmac("sha256", secret).update(raw).digest("hex") : "")
@@ -325,61 +283,76 @@ describe("Linear integration", () => {
     expect(payload.error).toBe("INVALID_SIGNATURE")
   })
 
-  it("accepts a signed webhook, upserts the issue, and dedups a replay", async () => {
+  it("accepts a signed webhook, queues a re-fetch, and drops a replay", async () => {
     // `beforeEach` disables sync deployment-wide so the connect tests don't call
-    // out. The webhook honours that same toggle now, so re-enable it here.
-    delete process.env.LINEAR_SYNC_ENABLED
+    // out. The webhook honours that same toggle, so re-enable it here.
     const actor = await signUpAndOrg()
-    await db.insert(linearConnection).values({
-      orgId: actor.orgId,
-      userId: actor.userId,
-      token: encryptToken("lin_k"),
+    const connection = await insertConnection(actor, {
       webhookToken: "wh-2",
       webhookSecret: encryptToken("topsecret"),
     })
+    await issueBinding(connection) // sync on
+    // The payload is never trusted as data: only the id routes a re-fetch.
     const raw = JSON.stringify({
       action: "create",
       type: "Issue",
-      data: {
-        id: "issue-wh",
-        identifier: "ENG-7",
-        title: "From webhook",
-        state: { name: "Todo", type: "unstarted" },
-      },
+      data: { id: "issue-wh", identifier: "ENG-7", title: "FORGED title" },
     })
 
     const res = await handleLinearWebhook(webhookRequest("wh-2", "topsecret", raw))
     expect(res.status).toBe(200)
-    const payload = (await res.json()) as { ok?: boolean; deduped?: boolean }
-    expect(payload.ok).toBe(true)
-    expect(payload.deduped).toBeFalsy()
+    expect(await res.json()).toEqual({ ok: true })
 
-    const [issue] = await db
-      .select()
-      .from(linearIssue)
-      .where(and(eq(linearIssue.orgId, actor.orgId), eq(linearIssue.linearId, "issue-wh")))
-      .limit(1)
-    expect(issue?.identifier).toBe("ENG-7")
-    expect(issue?.state).toBe("Todo")
-
-    // Replaying the identical delivery is deduped, not reprocessed.
     const replay = await handleLinearWebhook(webhookRequest("wh-2", "topsecret", raw))
-    const replayPayload = (await replay.json()) as { deduped?: boolean }
-    expect(replayPayload.deduped).toBe(true)
+    expect(await replay.json()).toEqual({ ok: true, duplicate: true })
+
+    const binding = await issueBinding(connection)
+    const jobs = await pool.query<{ payload: { externalId: string } }>(
+      `SELECT payload FROM jobs WHERE kind = $1 AND payload->>'bindingId' = $2`,
+      [FETCH_JOB, binding.id],
+    )
+    expect(jobs.rows.map((r) => r.payload.externalId)).toEqual(["issue-wh"])
+
+    // Running the fetch mirrors Linear's CURRENT state, not the webhook body.
+    setLinearFetchForTest(async (_input, init) => {
+      const { query } = queryOf(init)
+      if (query.includes("query Issue("))
+        return okData({ issue: issueNode("issue-wh", "ENG-7", "Real title") })
+      return new Response("unexpected", { status: 500 })
+    })
+    await runFetch(binding.id, "issue-wh")
+    const tickets = await ticketStates(binding)
+    expect(tickets).toEqual([expect.objectContaining({ identifier: "ENG-7", title: "Real title" })])
+  })
+
+  it("a fetch of a deleted / archived issue archives its record", async () => {
+    const actor = await signUpAndOrg()
+    const connection = await insertConnection(actor)
+    let archived = false
+    setLinearFetchForTest(async (_input, init) => {
+      const { query } = queryOf(init)
+      if (query.includes("query Issue(")) {
+        return okData({
+          issue: {
+            ...issueNode("issue-del", "ENG-9", "Doomed"),
+            archivedAt: archived ? "2026-06-11T00:00:00Z" : null,
+          },
+        })
+      }
+      return new Response("unexpected", { status: 500 })
+    })
+    const binding = await issueBinding(connection)
+    await runFetch(binding.id, "issue-del")
+    expect(await ticketStates(binding)).toHaveLength(1)
+    archived = true
+    await runFetch(binding.id, "issue-del")
+    expect(await ticketStates(binding)).toHaveLength(0)
   })
 
   it("write-back: updateLinearIssue calls issueUpdate and re-mirrors the issue", async () => {
     const actor = await signUpAndOrg()
-    const [connection] = await db
-      .insert(linearConnection)
-      .values({
-        orgId: actor.orgId,
-        userId: actor.userId,
-        token: encryptToken("lin_k"),
-        webhookToken: randomUUID(),
-      })
-      .returning()
-    if (!connection) throw new Error("missing connection")
+    const connection = await insertConnection(actor)
+    await issueBinding(connection) // sync on
 
     let seenVars: unknown
     setLinearFetchForTest(async (_input, init) => {
@@ -405,13 +378,10 @@ describe("Linear integration", () => {
     expect(issue?.identifier).toBe("ENG-3")
     expect(seenVars).toEqual({ id: "issue-3", input: { stateId: "state-done" } })
 
-    const [row] = await db
-      .select()
-      .from(linearIssue)
-      .where(eq(linearIssue.linearId, "issue-3"))
-      .limit(1)
-    expect(row?.state).toBe("Done")
-    expect(row?.stateType).toBe("completed")
+    const binding = await issueBinding(connection)
+    expect(await ticketStates(binding)).toEqual([
+      expect.objectContaining({ identifier: "ENG-3", title: "Done record", status: "completed" }),
+    ])
   })
 
   it("write-back: closeLinearIssue resolves a completed state then updates", async () => {
@@ -447,13 +417,12 @@ describe("Linear integration", () => {
   })
 })
 
-describe("Linear → Kahuna concept mirror (Phase 1)", () => {
+describe("Linear sync via the connector", () => {
   const oldEnv = { ...process.env }
 
   beforeEach(() => {
     process.env.INTEGRATION_ENCRYPTION_KEY =
       "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
-    process.env.LINEAR_SYNC_ENABLED = "0"
   })
 
   afterEach(() => {
@@ -461,107 +430,134 @@ describe("Linear → Kahuna concept mirror (Phase 1)", () => {
     process.env = { ...oldEnv }
   })
 
-  // Two issues; `title` is parameterized so a re-sync can change a value.
-  const mockIssues = (title: string) =>
+  /** `nodes` per call; records every `filter` the pull sent. */
+  const mockIssues = (nodes: () => unknown[], filters: unknown[] = []) =>
     setLinearFetchForTest(async (_input, init) => {
-      const { query } = queryOf(init)
+      const { query, variables } = queryOf(init)
       if (query.includes("issues(first")) {
+        filters.push((variables as { filter?: unknown })?.filter)
         return okData({
-          issues: {
-            pageInfo: { hasNextPage: false, endCursor: null },
-            nodes: [
-              {
-                id: "i1",
-                identifier: "ENG-1",
-                title,
-                url: "https://linear.app/x/issue/ENG-1",
-                priority: 2,
-                updatedAt: "2026-06-10T00:00:00Z",
-                state: { name: "In Progress", type: "started" },
-                assignee: { id: "u1", name: "Ada" },
-                team: { id: "t1", key: "ENG" },
-              },
-              {
-                id: "i2",
-                identifier: "ENG-2",
-                title: "Second",
-                state: { name: "Done", type: "completed" },
-                team: { id: "t1", key: "ENG" },
-              },
-            ],
-          },
+          issues: { pageInfo: { hasNextPage: false, endCursor: null }, nodes: nodes() },
         })
       }
       return new Response("unexpected", { status: 500 })
     })
 
-  const instanceStates = (orgId: string, conceptId: string) =>
-    pool
-      .query<{ state: Record<string, unknown> }>(
-        `SELECT state FROM record_versions WHERE org_id = $1 AND concept_id = $2 AND archived_at IS NULL`,
-        [orgId, conceptId],
-      )
-      .then((r) => r.rows.map((row) => row.state))
-
-  it("mirrors synced issues into a Ticket concept and re-syncs idempotently", async () => {
+  it("mirrors issues into a managed Ticket concept and re-syncs in place", async () => {
     const actor = await signUpAndOrg()
-    const [connection] = await db
-      .insert(linearConnection)
-      .values({
-        orgId: actor.orgId,
-        userId: actor.userId,
-        token: encryptToken("lin_k"),
-        webhookToken: randomUUID(),
-      })
-      .returning()
-    if (!connection) throw new Error("missing connection")
-
-    mockIssues("First title")
-    await syncLinearConnection(connection.id)
-
-    // The connector provisioned a Ticket concept and stored its ids on the row.
-    const [conn1] = await db
-      .select()
-      .from(linearConnection)
-      .where(eq(linearConnection.id, connection.id))
-      .limit(1)
-    expect(conn1?.conceptId).toBeTruthy()
-    const conceptId = conn1?.conceptId as string
-    const fieldMap = (conn1?.fieldMap ?? {}) as Record<string, string>
-    expect(fieldMap.identifier).toBeTruthy()
-
-    const concept = await pool.query<{ name: string }>(
-      `SELECT name FROM concepts WHERE org_id = $1 AND id = $2`,
-      [actor.orgId, conceptId],
+    const connection = await insertConnection(actor)
+    let title = "First title"
+    const filters: unknown[] = []
+    mockIssues(
+      () => [
+        {
+          ...issueNode("i1", "ENG-1", title),
+          url: "https://linear.app/x/issue/ENG-1",
+          priority: 2,
+          assignee: { id: "u1", name: "Ada" },
+        },
+        { ...issueNode("i2", "ENG-2", "Second"), state: { name: "Done", type: "completed" } },
+      ],
+      filters,
     )
-    expect(concept.rows[0]?.name).toBe("Linear - Ticket")
+    const binding = await issueBinding(connection)
+    expect(await runPull(binding.id)).toMatchObject({ done: true, applied: 2, failed: 0 })
 
-    const fId = fieldMap.identifier as string
-    const fTitle = fieldMap.title as string
-    const fStatus = fieldMap.status as string
-    const fAssignee = fieldMap.assignee as string
-    const fTeam = fieldMap.team as string
-    const fPriority = fieldMap.priority as string
+    const concept = await pool.query<{ name: string; managed_by: string }>(
+      `SELECT name, managed_by FROM concepts WHERE id = $1`,
+      [binding.conceptId],
+    )
+    expect(concept.rows[0]).toEqual({ name: "Linear - Ticket", managed_by: "linear" })
 
-    const states = await instanceStates(actor.orgId, conceptId)
+    const states = await ticketStates(binding)
     expect(states).toHaveLength(2)
-    const eng1 = states.find((s) => s[fId] === "ENG-1")
-    if (!eng1) throw new Error("ENG-1 recordVersion missing")
-    expect(eng1[fTitle]).toBe("First title")
-    expect(eng1[fStatus]).toBe("started") // mapped from Linear state.type
-    expect(eng1[fAssignee]).toBe("Ada")
-    expect(eng1[fTeam]).toBe("ENG")
-    expect(eng1[fPriority]).toBe(2)
-    // Raw payload is NOT written into record version fields (only typed columns).
-    expect(Object.keys(eng1).every((k) => Object.values(fieldMap).includes(k))).toBe(true)
+    expect(states.find((s) => s.identifier === "ENG-1")).toMatchObject({
+      linearId: "i1",
+      title: "First title",
+      status: "started",
+      assignee: "Ada",
+      team: "ENG",
+      priority: 2,
+    })
 
-    // Second sync with a changed title: same record version count, updated in place.
-    mockIssues("Renamed title")
-    await syncLinearConnection(connection.id)
+    // Second run is incremental (filtered by updatedAt) and updates in place.
+    title = "Renamed title"
+    await runPull(binding.id)
+    expect(filters[0]).toEqual({})
+    expect(filters[1]).toMatchObject({ updatedAt: { gte: expect.any(String) } })
+    const after = await ticketStates(binding)
+    expect(after).toHaveLength(2)
+    expect(after.find((s) => s.identifier === "ENG-1")?.title).toBe("Renamed title")
+  })
 
-    const states2 = await instanceStates(actor.orgId, conceptId)
-    expect(states2).toHaveLength(2)
-    const eng1b = states2.find((s) => s[fId] === "ENG-1")
-    expect(eng1b?.[fTitle]).toBe("Renamed title")
+  it("adopts tickets mirrored before links existed (keyed by identifier)", async () => {
+    const actor = await signUpAndOrg()
+    const connection = await insertConnection(actor)
+    mockIssues(() => [issueNode("i1", "ENG-1", "One")])
+    const binding = await issueBinding(connection)
+    await runPull(binding.id)
+    // Pre-connector records: keyed by `identifier` only, no link, no linearId.
+    await pool.query(`DELETE FROM integration_link WHERE binding_id = $1`, [binding.id])
+    await pool.query(`UPDATE record_versions SET state = state - $2::text WHERE concept_id = $1`, [
+      binding.conceptId,
+      binding.fieldMap.linearId,
+    ])
+    await pool.query(`UPDATE integration_binding SET cursor = '{}' WHERE id = $1`, [binding.id])
+    await runPull(binding.id)
+    expect(await ticketStates(binding)).toEqual([
+      expect.objectContaining({ identifier: "ENG-1", linearId: "i1" }),
+    ])
+  })
+
+  it("a full snapshot archives issues that disappeared from Linear", async () => {
+    const actor = await signUpAndOrg()
+    const connection = await insertConnection(actor)
+    let nodes = [issueNode("i1", "ENG-1", "Keep"), issueNode("i2", "ENG-2", "Gone")]
+    mockIssues(() => nodes)
+    const binding = await issueBinding(connection)
+    await runPull(binding.id)
+    nodes = [issueNode("i1", "ENG-1", "Keep")]
+    await pool.query(`UPDATE integration_binding SET cursor = '{}' WHERE id = $1`, [binding.id])
+    expect(await runPull(binding.id)).toMatchObject({ archived: 1 })
+    expect((await ticketStates(binding)).map((s) => s.identifier)).toEqual(["ENG-1"])
+  })
+
+  it("browses issues newest first, searching titles case-insensitively", async () => {
+    const actor = await signUpAndOrg()
+    const connection = await insertConnection(actor)
+    const calls: Array<{ query: string; variables: unknown }> = []
+    setLinearFetchForTest(async (_input, init) => {
+      const q = queryOf(init)
+      calls.push(q)
+      return okData({
+        issues: {
+          pageInfo: { hasNextPage: true, endCursor: "cur-2" },
+          nodes: [issueNode("i9", "ENG-9", "Login bug")],
+        },
+      })
+    })
+    const object = linearConnector.sync!.objects[0]!
+    const page = await object.browse!(connection, { search: "login", page: null, limit: 25 })
+    expect(page.records.map((r) => r.externalId)).toEqual(["i9"])
+    expect(page.nextPage).toBe("cur-2")
+    expect(calls[0]!.query).toContain("orderBy: updatedAt")
+    expect(calls[0]!.variables).toEqual({
+      first: 25,
+      after: null,
+      filter: { title: { containsIgnoreCase: "login" } },
+    })
+  })
+
+  it("connecting creates the Issue binding switched off — nothing is imported", async () => {
+    const actor = await signUpAndOrg()
+    const connection = await insertConnection(actor)
+    expect(await linearConnector.connection(connection.id)).not.toBeNull()
+    const binding = await ensureBinding(
+      linearConnector,
+      connection,
+      linearConnector.sync!.objects[0]!,
+    )
+    expect(binding).toMatchObject({ enabled: false, conceptId: null })
+    expect(await enqueuePull(binding)).toBeNull()
   })
 })

@@ -16,6 +16,7 @@ const CFG: RetentionConfig = {
   disconnectedDays: 30,
   dedupeDays: 30,
   clayJobDays: 90,
+  jobsDoneDays: 7,
 }
 
 const newUser = async () => {
@@ -177,22 +178,23 @@ describe("runRetention", () => {
   it("deleted-upstream markers go after the period; live rows stay however old", async () => {
     const { orgId, userId } = await newOrg()
     const conn = await googleConnection(orgId, userId)
-    const event = (id: string, deletedAt: Date | null) =>
+    // `synced_at` defaults to now, so only the deleted-upstream rule can apply.
+    const thread = (id: string, deletedAt: Date | null) =>
       pool.query(
-        `INSERT INTO google_calendar_event (connection_id, org_id, user_id, google_event_id, start_at, deleted_at)
-         VALUES ($1, $2, $3, $4, $5, $6)`,
-        [conn, orgId, userId, id, ago(800), deletedAt],
+        `INSERT INTO google_gmail_thread (connection_id, org_id, user_id, thread_id, deleted_at)
+         VALUES ($1, $2, $3, $4, $5)`,
+        [conn, orgId, userId, id, deletedAt],
       )
-    await event("gone-old", ago(40))
-    await event("gone-recent", ago(10))
-    await event("live-old", null)
+    await thread("gone-old", ago(40))
+    await thread("gone-recent", ago(10))
+    await thread("live", null)
 
     await runRetention(pool, CFG, NOW)
-    const rows = await pool.query<{ google_event_id: string }>(
-      `SELECT google_event_id FROM google_calendar_event WHERE org_id = $1 ORDER BY 1`,
+    const rows = await pool.query<{ thread_id: string }>(
+      `SELECT thread_id FROM google_gmail_thread WHERE org_id = $1 ORDER BY 1`,
       [orgId],
     )
-    expect(rows.rows.map((r) => r.google_event_id)).toEqual(["gone-recent", "live-old"])
+    expect(rows.rows.map((r) => r.thread_id)).toEqual(["gone-recent", "live"])
   })
 
   it("mirror data and sync cursors of a long-disconnected connection go; connected ones stay", async () => {
@@ -201,11 +203,7 @@ describe("runRetention", () => {
     const disconnected = await googleConnection(orgId, userId, ago(40))
     const recentlyDisconnected = await googleConnection(orgId, otherUser, ago(5))
     for (const conn of [disconnected, recentlyDisconnected]) {
-      await pool.query(
-        `INSERT INTO google_calendar_event (connection_id, org_id, user_id, google_event_id)
-         VALUES ($1, $2, $3, 'ev')`,
-        [conn, orgId, conn === disconnected ? userId : otherUser],
-      )
+      await pool.query(`INSERT INTO google_calendar_sync (connection_id) VALUES ($1)`, [conn])
       await pool.query(
         `INSERT INTO google_gmail_sync (connection_id, history_id) VALUES ($1, '1')`,
         [conn],
@@ -213,9 +211,9 @@ describe("runRetention", () => {
     }
 
     await runRetention(pool, CFG, NOW)
-    expect(await count("google_calendar_event", "connection_id = $1", [disconnected])).toBe(0)
+    expect(await count("google_calendar_sync", "connection_id = $1", [disconnected])).toBe(0)
     expect(await count("google_gmail_sync", "connection_id = $1", [disconnected])).toBe(0)
-    expect(await count("google_calendar_event", "connection_id = $1", [recentlyDisconnected])).toBe(
+    expect(await count("google_calendar_sync", "connection_id = $1", [recentlyDisconnected])).toBe(
       1,
     )
     expect(await count("google_gmail_sync", "connection_id = $1", [recentlyDisconnected])).toBe(1)
@@ -262,6 +260,28 @@ describe("runRetention", () => {
     expect(jobs.rows.map((r) => r.status)).toEqual(["done", "pending"])
   })
 
+  it("completed jobs expire; dead, pending and recent ones stay", async () => {
+    const orgId = `org-${randomUUID()}`
+    for (const [status, days] of [
+      ["done", 10],
+      ["done", 1],
+      ["dead", 400],
+      ["pending", 400],
+    ] as const) {
+      await pool.query(
+        `INSERT INTO jobs (org_id, kind, status, finished_at) VALUES ($1, 'test.retention', $2, $3)`,
+        [orgId, status, status === "pending" ? null : ago(days)],
+      )
+    }
+    await runRetention(pool, CFG, NOW)
+    const left = await pool.query<{ status: string }>(
+      `SELECT status FROM jobs WHERE org_id = $1 ORDER BY status, finished_at`,
+      [orgId],
+    )
+    expect(left.rows.map((r) => r.status)).toEqual(["dead", "done", "pending"])
+    await pool.query(`DELETE FROM jobs WHERE org_id = $1`, [orgId])
+  })
+
   it("never touches the engine event log", async () => {
     const { orgId } = await newOrg()
     const subjectId = randomUUID()
@@ -279,6 +299,7 @@ describe("runRetention", () => {
         disconnectedDays: 1,
         dedupeDays: 1,
         clayJobDays: 1,
+        jobsDoneDays: 1,
       },
       NOW,
     )

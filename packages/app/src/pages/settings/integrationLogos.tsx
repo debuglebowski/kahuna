@@ -69,3 +69,4 @@ function Lettermark({ label, color }: { label: string; color: string }) {
 
 export const ApolloLogo = () => <Lettermark label="A" color="#5B5BD6" />
 export const ClayLogo = () => <Lettermark label="C" color="#B45309" />
+export const ZeroLogo = () => <Lettermark label="0" color="#111827" />

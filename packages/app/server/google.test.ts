@@ -2,7 +2,6 @@ import { randomUUID } from "node:crypto"
 import { and, eq } from "drizzle-orm"
 import { afterEach, beforeEach, describe, expect, it } from "vitest"
 import {
-  googleCalendarEvent,
   googleCalendarSync,
   googleConnection,
   googleGmailMessage,
@@ -19,6 +18,7 @@ import {
   encryptToken,
   GOOGLE_SCOPES,
   getGoogleThread,
+  googleCalendarConnector,
   googleRequest,
   googleStatus,
   handleCalendarPush,
@@ -32,6 +32,15 @@ import {
   syncGoogleConnection,
 } from "./google"
 import { updateIntegrationSettings } from "./integrationSettings"
+import { setBindingEnabled } from "./integrations/mapping"
+import {
+  applyRemoteDeletion,
+  type Binding,
+  bindingsForConnection,
+  PULL_JOB,
+  runPull,
+} from "./integrations/sync"
+import { enabledBinding } from "./integrations/testSupport"
 import { createUserDirect } from "./provision"
 
 const cookieHeader = (res: Response): string =>
@@ -64,16 +73,62 @@ const signUpAndOrg = async () => {
 const okJson = (body: unknown) =>
   new Response(JSON.stringify(body), { headers: { "content-type": "application/json" } })
 
-const instanceStates = async (
-  orgId: string,
-  conceptId: string,
-): Promise<Record<string, unknown>[]> => {
-  const r = await pool.query<{ state: Record<string, unknown> }>(
-    `SELECT state FROM record_versions WHERE org_id = $1 AND concept_id = $2 AND archived_at IS NULL`,
-    [orgId, conceptId],
-  )
-  return r.rows.map((row) => row.state)
+/** Queue the connection's sync, then run its pulls inline (no job worker in tests). */
+const syncNow = async (connectionId: string) => {
+  await syncGoogleConnection(connectionId)
+  // Off until the member enables it — the way they would after setting it up.
+  for (const b of await bindingsForConnection(googleCalendarConnector.id, connectionId))
+    if (!b.enabled) await setBindingEnabled(b.orgId, b.id, true)
+  const bindings = await bindingsForConnection(googleCalendarConnector.id, connectionId)
+  for (const b of bindings) await runPull(b.id)
+  return (await bindingsForConnection(googleCalendarConnector.id, connectionId))[0]
 }
+
+/** Live event records of a binding, keyed by field KEY (not field id), by event id. */
+const eventStates = async (binding: Binding | undefined) => {
+  if (!binding?.conceptId) return {}
+  const r = await pool.query<{ state: Record<string, unknown> }>(
+    `SELECT DISTINCT ON (v.record_id) v.state
+       FROM record_versions v JOIN records rec ON rec.id = v.record_id
+      WHERE v.concept_id = $1 AND v.archived_at IS NULL AND rec.archived_at IS NULL
+      ORDER BY v.record_id, v.version_seq DESC`,
+    [binding.conceptId],
+  )
+  const out: Record<string, Record<string, unknown>> = {}
+  for (const { state } of r.rows) {
+    const byKey = Object.fromEntries(
+      Object.entries(binding.fieldMap).map(([key, id]) => [key, state[id] ?? null]),
+    )
+    out[String(byKey.externalId)] = byKey
+  }
+  return out
+}
+
+const calendarConnection = async (actor: { orgId: string; userId: string }) => {
+  const [connection] = await db
+    .insert(googleConnection)
+    .values({
+      orgId: actor.orgId,
+      userId: actor.userId,
+      scopes: GOOGLE_SCOPES.calendarEvents,
+      accessToken: encryptToken("access"),
+      accessTokenExpiresAt: new Date(Date.now() + 5 * 60_000),
+    })
+    .returning()
+  if (!connection) throw new Error("missing connection")
+  return connection
+}
+
+const gEvent = (id: string, summary: string, extra: Record<string, unknown> = {}) => ({
+  id,
+  summary,
+  status: "confirmed",
+  start: { dateTime: "2026-06-13T10:00:00Z" },
+  end: { dateTime: "2026-06-13T11:00:00Z" },
+  attendees: [{ email: "a@test.dev" }],
+  updated: "2026-06-13T09:00:00Z",
+  ...extra,
+})
 
 describe("Google integration", () => {
   const oldEnv = { ...process.env }
@@ -84,7 +139,6 @@ describe("Google integration", () => {
     process.env.GOOGLE_REDIRECT_URI = "http://localhost/api/integrations/google/callback"
     process.env.INTEGRATION_ENCRYPTION_KEY =
       "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
-    process.env.GOOGLE_SYNC_ENABLED = "0"
     process.env.GOOGLE_WATCH_ENABLED = "0"
   })
 
@@ -163,25 +217,12 @@ describe("Google integration", () => {
         return okJson({ access_token: "fresh-access", expires_in: 3600 })
       }
       if (url.includes("/calendar/v3/calendars/primary/events")) {
-        return okJson({
-          items: [
-            {
-              id: "event-1",
-              summary: "Planning",
-              status: "confirmed",
-              start: { dateTime: "2026-06-13T10:00:00Z" },
-              end: { dateTime: "2026-06-13T11:00:00Z" },
-              attendees: [{ email: "a@test.dev" }],
-              updated: "2026-06-13T09:00:00Z",
-            },
-          ],
-          nextSyncToken: "sync-1",
-        })
+        return okJson({ items: [gEvent("event-1", "Planning")], nextSyncToken: "sync-1" })
       }
       return new Response("unexpected", { status: 500 })
     })
 
-    await syncGoogleConnection(connection.id)
+    const binding = await syncNow(connection.id)
 
     const [updated] = await db
       .select()
@@ -190,150 +231,164 @@ describe("Google integration", () => {
       .limit(1)
     expect(decryptToken(updated?.accessToken)).toBe("fresh-access")
     expect(calls.some((u) => u.includes("oauth2.googleapis.com/token"))).toBe(true)
-    const [event] = await db
-      .select()
-      .from(googleCalendarEvent)
-      .where(eq(googleCalendarEvent.googleEventId, "event-1"))
-      .limit(1)
-    expect(event?.summary).toBe("Planning")
-    const [sync] = await db
-      .select()
-      .from(googleCalendarSync)
-      .where(eq(googleCalendarSync.connectionId, connection.id))
-      .limit(1)
-    expect(sync?.syncToken).toBe("sync-1")
+    expect((await eventStates(binding))["event-1"]?.title).toBe("Planning")
+    expect(binding?.cursor?.since).toBe("sync-1")
   })
 
-  it("mirrors Calendar events into an Event concept (idempotent)", async () => {
+  it("mirrors Calendar events into an Event concept; the feed carries edits and cancellations", async () => {
     const actor = await signUpAndOrg()
-    const [connection] = await db
-      .insert(googleConnection)
-      .values({
-        orgId: actor.orgId,
-        userId: actor.userId,
-        scopes: GOOGLE_SCOPES.calendarEvents,
-        accessToken: encryptToken("access"),
-        accessTokenExpiresAt: new Date(Date.now() + 5 * 60_000),
-      })
-      .returning()
-    if (!connection) throw new Error("missing connection")
+    const connection = await calendarConnection(actor)
 
-    let title = "Planning"
+    const seen: URL[] = []
+    let page: { items: unknown[]; nextSyncToken: string } = {
+      items: [
+        gEvent("event-1", "Planning", { location: "Room A" }),
+        gEvent("event-2", "Standup"),
+        // Cancelled before we ever saw it: never becomes a record.
+        gEvent("event-x", "Never", { status: "cancelled" }),
+      ],
+      nextSyncToken: "sync-1",
+    }
     setGoogleFetchForTest(async (input) => {
-      const url = String(input)
-      if (url.includes("/calendar/v3/calendars/primary/events")) {
+      const url = new URL(String(input))
+      if (url.pathname.endsWith("/calendars/primary/events")) {
+        seen.push(url)
+        return okJson(page)
+      }
+      return new Response("unexpected", { status: 500 })
+    })
+
+    const binding = await syncNow(connection.id)
+    const concept = await pool.query<{ name: string; managed_by: string }>(
+      `SELECT name, managed_by FROM concepts WHERE id = $1`,
+      [binding?.conceptId],
+    )
+    expect(concept.rows[0]).toEqual({
+      name: "Google - Calendar Event",
+      managed_by: "google.calendar",
+    })
+    const first = await eventStates(binding)
+    expect(Object.keys(first).sort()).toEqual(["event-1", "event-2"])
+    expect(first["event-1"]).toMatchObject({ title: "Planning", location: "Room A" })
+    expect(first["event-1"]?.startsAt).toBeTruthy()
+    // The first run lists a window; it never sends a syncToken.
+    expect(seen[0]?.searchParams.get("syncToken")).toBeNull()
+    expect(seen[0]?.searchParams.get("timeMin")).toBeTruthy()
+
+    // Incremental: an edit (location removed upstream → cleared) and a cancellation.
+    page = {
+      items: [
+        gEvent("event-1", "Replanning"),
+        gEvent("event-2", "Standup", { status: "cancelled" }),
+      ],
+      nextSyncToken: "sync-2",
+    }
+    const second = await syncNow(connection.id)
+    expect(seen[1]?.searchParams.get("syncToken")).toBe("sync-1")
+    expect(await eventStates(second)).toEqual({
+      "event-1": expect.objectContaining({ title: "Replanning", location: null }),
+    })
+    expect(second?.cursor?.since).toBe("sync-2")
+  })
+
+  it("an expired syncToken (410) re-lists the window instead of failing", async () => {
+    const actor = await signUpAndOrg()
+    const connection = await calendarConnection(actor)
+    let expired = false
+    setGoogleFetchForTest(async (input) => {
+      const url = new URL(String(input))
+      if (url.pathname.endsWith("/calendars/primary/events")) {
+        if (expired && url.searchParams.get("syncToken"))
+          return new Response("gone", { status: 410 })
         return okJson({
-          items: [
-            {
-              id: "event-1",
-              summary: title,
-              status: "confirmed",
-              location: "Room A",
-              start: { dateTime: "2026-06-13T10:00:00Z" },
-              end: { dateTime: "2026-06-13T11:00:00Z" },
-              attendees: [{ email: "a@test.dev" }],
-              updated: "2026-06-13T09:00:00Z",
-            },
-          ],
-          nextSyncToken: "sync-1",
+          items: [gEvent("event-1", expired ? "After" : "Before")],
+          nextSyncToken: expired ? "sync-new" : "sync-old",
         })
       }
       return new Response("unexpected", { status: 500 })
     })
-
-    await syncGoogleConnection(connection.id)
-
-    const [conn1] = await db
-      .select()
-      .from(googleConnection)
-      .where(eq(googleConnection.id, connection.id))
-      .limit(1)
-    expect(conn1?.conceptId).toBeTruthy()
-    const conceptId = conn1?.conceptId as string
-    const fieldMap = (conn1?.fieldMap ?? {}) as Record<string, string>
-    expect(fieldMap.externalId).toBeTruthy()
-
-    const concept = await pool.query<{ name: string }>(
-      `SELECT name FROM concepts WHERE org_id = $1 AND id = $2`,
-      [actor.orgId, conceptId],
-    )
-    expect(concept.rows[0]?.name).toBe("Google - Calendar Event")
-
-    const fId = fieldMap.externalId as string
-    const fTitle = fieldMap.title as string
-    const fStarts = fieldMap.startsAt as string
-    const fLocation = fieldMap.location as string
-
-    const states1 = await instanceStates(actor.orgId, conceptId)
-    expect(states1).toHaveLength(1)
-    const ev = states1.find((s) => s[fId] === "event-1")
-    if (!ev) throw new Error("event-1 recordVersion missing")
-    expect(ev[fTitle]).toBe("Planning")
-    expect(ev[fLocation]).toBe("Room A")
-    expect(ev[fStarts]).toBeTruthy()
-    // Raw payload / attendees are NOT written into record version fields (only typed columns).
-    expect(Object.keys(ev).every((k) => Object.values(fieldMap).includes(k))).toBe(true)
-
-    // Second sync with a changed title: same record version count, updated in place.
-    title = "Replanning"
-    await syncGoogleConnection(connection.id)
-    const states2 = await instanceStates(actor.orgId, conceptId)
-    expect(states2).toHaveLength(1)
-    const ev2 = states2.find((s) => s[fId] === "event-1")
-    expect(ev2?.[fTitle]).toBe("Replanning")
+    await syncNow(connection.id)
+    expired = true
+    const binding = await syncNow(connection.id)
+    expect((await eventStates(binding))["event-1"]?.title).toBe("After")
+    expect(binding?.cursor?.since).toBe("sync-new")
+    expect(binding?.lastError).toBeNull()
   })
 
-  it("dedupes Calendar push notifications", async () => {
+  it("one meeting in two members' calendars is one record, kept until both drop it", async () => {
     const actor = await signUpAndOrg()
-    const [connection] = await db
-      .insert(googleConnection)
-      .values({
-        orgId: actor.orgId,
-        userId: actor.userId,
-        scopes: GOOGLE_SCOPES.calendarEvents,
-        accessToken: encryptToken("access"),
-        accessTokenExpiresAt: new Date(Date.now() + 5 * 60_000),
-      })
-      .returning()
-    if (!connection) throw new Error("missing connection")
-    await db.insert(googleCalendarSync).values({
-      connectionId: connection.id,
-      calendarId: "primary",
-      watchChannelId: "channel-1",
-      watchToken: "token-1",
+    const other = await createUserDirect({
+      email: `u-${randomUUID()}@test.dev`,
+      password: "password12345",
+      name: "Other",
     })
-
-    // `beforeEach` disables sync deployment-wide so the OAuth-callback tests
-    // don't call out. Push honours that same toggle now, so this test — which is
-    // specifically about the push path doing work — has to turn it back on.
-    delete process.env.GOOGLE_SYNC_ENABLED
-
-    let calendarCalls = 0
+    const a = await calendarConnection(actor)
+    const b = await calendarConnection({ orgId: actor.orgId, userId: other.userId })
     setGoogleFetchForTest(async (input) => {
-      const url = String(input)
-      if (url.includes("/calendar/v3/calendars/primary/events")) {
-        calendarCalls += 1
-        return okJson({ items: [], nextSyncToken: "sync-push" })
+      const url = new URL(String(input))
+      if (url.pathname.endsWith("/calendars/primary/events")) {
+        return okJson({ items: [gEvent("shared", "Kickoff")], nextSyncToken: "s" })
       }
       return new Response("unexpected", { status: 500 })
     })
-    const headers = new Headers({
-      "x-goog-channel-id": "channel-1",
-      "x-goog-channel-token": "token-1",
-      "x-goog-message-number": "99",
-      "x-goog-resource-state": "exists",
+    const bindingA = await syncNow(a.id)
+    const bindingB = await syncNow(b.id)
+    expect(bindingA?.conceptId).toBe(bindingB?.conceptId)
+    expect(Object.keys(await eventStates(bindingA))).toEqual(["shared"])
+
+    // A's copy is cancelled (e.g. removed from the invite): B still holds the record.
+    const links = await pool.query<{ binding_id: string; record_id: string }>(
+      `SELECT binding_id, record_id FROM integration_link WHERE external_id = 'shared' AND binding_id = ANY($1)`,
+      [[bindingA?.id, bindingB?.id]],
+    )
+    expect(new Set(links.rows.map((r) => r.record_id)).size).toBe(1)
+    const ref = (c: typeof a) => ({ id: c.id, orgId: c.orgId, userId: c.userId })
+    expect(await applyRemoteDeletion(bindingA!, ref(a), "shared")).toBe(false)
+    expect(Object.keys(await eventStates(bindingA))).toEqual(["shared"])
+    expect(await applyRemoteDeletion(bindingB!, ref(b), "shared")).toBe(true)
+    expect(await eventStates(bindingA)).toEqual({})
+  })
+
+  it("a push queues an incremental pull; redeliveries, handshakes and bad tokens don't", async () => {
+    const actor = await signUpAndOrg()
+    const connection = await calendarConnection(actor)
+    const channelId = `channel-${randomUUID()}`
+    await db.insert(googleCalendarSync).values({
+      connectionId: connection.id,
+      calendarId: "primary",
+      watchChannelId: channelId,
+      watchToken: "token-1",
     })
+    const object = googleCalendarConnector.sync!.objects[0]!
+    await enabledBinding(googleCalendarConnector, connection, object) // sync on
+    const push = (n: string, state = "exists", token = "token-1") =>
+      handleCalendarPush(
+        new Request("http://localhost/push", {
+          method: "POST",
+          headers: new Headers({
+            "x-goog-channel-id": channelId,
+            "x-goog-channel-token": token,
+            "x-goog-message-number": n,
+            "x-goog-resource-state": state,
+          }),
+        }),
+      )
+    const pullJobs = async () =>
+      (
+        await pool.query(`SELECT 1 FROM jobs WHERE kind = $1 AND org_id = $2`, [
+          PULL_JOB,
+          actor.orgId,
+        ])
+      ).rowCount
 
-    const first = await handleCalendarPush(
-      new Request("http://localhost/push", { method: "POST", headers }),
-    )
-    const second = await handleCalendarPush(
-      new Request("http://localhost/push", { method: "POST", headers }),
-    )
+    expect(await (await push("1", "sync")).json()).toEqual({ ok: true })
+    expect(await pullJobs()).toBe(0)
+    expect((await push("2", "exists", "forged")).status).toBe(403)
+    expect(await pullJobs()).toBe(0)
 
-    expect(first.status).toBe(200)
-    expect(second.status).toBe(200)
-    expect(calendarCalls).toBe(1)
+    expect(await (await push("99")).json()).toEqual({ ok: true })
+    expect(await (await push("99")).json()).toEqual({ ok: true, duplicate: true })
+    expect(await pullJobs()).toBe(1)
   })
 })
 
@@ -441,7 +496,6 @@ describe("Gmail is disabled", () => {
     process.env.GOOGLE_CLIENT_SECRET = "secret"
     process.env.INTEGRATION_ENCRYPTION_KEY =
       "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
-    process.env.GOOGLE_SYNC_ENABLED = "1"
     process.env.GOOGLE_PUBSUB_VERIFICATION_TOKEN = "push-secret"
     process.env.GOOGLE_PUBSUB_TOPIC = "projects/p/topics/t"
     urls.length = 0
@@ -502,7 +556,7 @@ describe("Gmail is disabled", () => {
     const actor = await signUpAndOrg()
     const connection = await legacyConnection(actor)
 
-    await syncGoogleConnection(connection.id)
+    await syncNow(connection.id)
 
     expect(urls.length).toBeGreaterThan(0)
     expect(gmailUrls()).toEqual([])

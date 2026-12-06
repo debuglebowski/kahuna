@@ -1,3 +1,4 @@
+import type { PgClient } from "@effect/sql-pg"
 import { and, asc, eq } from "drizzle-orm"
 import type { Effect } from "effect"
 import { member } from "#db"
@@ -175,7 +176,7 @@ export const resolveOrg = async (request: Request): Promise<OrgResolution> => {
  */
 export const runScoped = async <A, E>(
   request: Request,
-  effect: Effect.Effect<A, E, OrgContext | EngineServices>,
+  effect: Effect.Effect<A, E, OrgContext | EngineServices | PgClient.PgClient>,
 ): Promise<UseCaseResult<A>> => {
   const org = await resolveOrg(request)
   if (!org.ok) return { ok: false, status: org.status, code: org.code }

@@ -1,7 +1,15 @@
-import { PgClient } from "@effect/sql-pg"
-import { Effect } from "effect"
+import type { PgClient } from "@effect/sql-pg"
+import { Effect, Schema } from "effect"
 import type { Statement } from "effect/sql"
 import { BlobStore, type BlobStoreApi } from "../blob/BlobStore"
+import {
+  completeJobByDedupeKey,
+  enqueueJob,
+  type Job,
+  JobFatal,
+  JobRetry,
+  noteJobError,
+} from "./jobs"
 
 /**
  * SQL shared by everything that reads files or drops their bytes.
@@ -51,29 +59,34 @@ export const versionRefsWhere = (sql: Sql, where: Statement.Fragment) =>
 // ── durable blob deletion ─────────────────────────────────────────────────────
 //
 // A byte-dropping path calls `enqueueBlobDeletions` INSIDE its transaction, then
-// `flushBlobDeletions` with the same keys after commit. The queue row goes only
-// once the store confirmed the delete; anything left (store down, crash between
-// commit and flush) is retried by `drainBlobDeletions` from the retention tick.
-// A rolled-back transaction rolls the enqueue back with it, so bytes are only
-// ever deleted for a delete that actually committed.
+// `flushBlobDeletions` with the same keys after commit. Each key is a
+// `blob.delete` job (see `jobs.ts`); the flush deletes right away and marks the
+// job done once the store confirmed, and anything left (store down, crash between
+// commit and flush) is retried by the job worker via `blobDeleteHandler`. A
+// rolled-back transaction rolls the enqueue back with it, so bytes are only ever
+// deleted for a delete that actually committed.
 
-export const enqueueBlobDeletions = (
-  sql: Sql,
-  orgId: string | null,
-  refs: ReadonlyArray<string>,
-) =>
-  refs.length === 0
-    ? Effect.void
-    : Effect.forEach(
-        refs,
-        (ref) => sql`
-          INSERT INTO blob_deletions (content_ref, org_id) VALUES (${ref}, ${orgId})
-          ON CONFLICT (content_ref) DO NOTHING`,
-        { discard: true },
-      )
+export const BLOB_DELETE_JOB = "blob.delete"
+/** A blob store outage can last; with the 1h backoff cap this is ~1 day of tries. */
+export const BLOB_DELETE_MAX_ATTEMPTS = 30
+export const blobDeleteDedupeKey = (ref: string) => `${BLOB_DELETE_JOB}:${ref}`
 
-/** Delete `refs` from the store now; dequeue each one that succeeded and record
- *  the error on each one that didn't (left for the drain). Never fails. */
+export const enqueueBlobDeletions = (sql: Sql, orgId: string | null, refs: ReadonlyArray<string>) =>
+  Effect.forEach(
+    refs,
+    (ref) =>
+      enqueueJob(sql, {
+        orgId,
+        kind: BLOB_DELETE_JOB,
+        payload: { contentRef: ref },
+        dedupeKey: blobDeleteDedupeKey(ref),
+        maxAttempts: BLOB_DELETE_MAX_ATTEMPTS,
+      }),
+    { discard: true },
+  )
+
+/** Delete `refs` from the store now; complete each job that succeeded and note
+ *  the error on each one that didn't (left for the worker). Never fails. */
 export const flushBlobDeletions = (sql: Sql, blob: BlobStoreApi, refs: ReadonlyArray<string>) =>
   Effect.gen(function* () {
     let deleted = 0
@@ -81,30 +94,26 @@ export const flushBlobDeletions = (sql: Sql, blob: BlobStoreApi, refs: ReadonlyA
       const ok = yield* blob.del(ref).pipe(
         Effect.as(true),
         Effect.catch((e) =>
-          sql`
-            UPDATE blob_deletions SET attempts = attempts + 1, last_error = ${e.message}
-            WHERE content_ref = ${ref}`.pipe(Effect.as(false)),
+          noteJobError(sql, blobDeleteDedupeKey(ref), e.message).pipe(Effect.as(false)),
         ),
       )
       if (ok) {
-        yield* sql`DELETE FROM blob_deletions WHERE content_ref = ${ref}`
+        yield* completeJobByDedupeKey(sql, blobDeleteDedupeKey(ref))
         deleted++
       }
     }
     return deleted
   }).pipe(Effect.catch(() => Effect.succeed(0)))
 
-/** Retry whatever is still queued, oldest first, `batch` at a time. Across all
- *  orgs (a maintenance sweep). Returns how many were deleted. */
-export const drainBlobDeletions = (batch = 500) =>
+const BlobDeletePayload = Schema.Struct({ contentRef: Schema.String })
+
+/** The `blob.delete` job: drop the bytes. Deleting a missing key is a no-op in
+ *  every driver, so a re-run after a lease expiry is harmless. */
+export const blobDeleteHandler = (job: Job) =>
   Effect.gen(function* () {
-    const sql = yield* PgClient.PgClient
     const blob = yield* BlobStore
-    const rows = yield* sql<{ readonly content_ref: string }>`
-      SELECT content_ref FROM blob_deletions ORDER BY enqueued_at LIMIT ${batch}`
-    return yield* flushBlobDeletions(
-      sql,
-      blob,
-      rows.map((r) => r.content_ref),
+    const { contentRef } = yield* Schema.decodeUnknownEffect(BlobDeletePayload)(job.payload).pipe(
+      Effect.mapError(() => new JobFatal({ message: "malformed blob.delete payload" })),
     )
+    yield* blob.del(contentRef).pipe(Effect.mapError((e) => new JobRetry({ message: e.message })))
   })

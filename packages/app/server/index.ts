@@ -8,6 +8,8 @@ import { startDecayTick } from "./decay-tick"
 import { startGoogleWatchRenewal } from "./google"
 import { withApiSecurityHeaders, withAppSecurityHeaders } from "./headers"
 import { assertEncryptionKey } from "./integrations/crypto"
+import { startIntegrationSync } from "./integrations/worker"
+import { startJobWorker } from "./jobs"
 import { startRetentionTick } from "./retention-tick"
 import { handleApi, isBetterAuthPath, isBlockedSsoPath } from "./router"
 import { rpcHandler } from "./rpc"
@@ -27,6 +29,11 @@ const DIST = path.resolve(import.meta.dirname, "../dist")
 startHub()
 startDecayTick()
 startRetentionTick()
+// Durable job queue (blob deletions, integration pushes, …). SKIP LOCKED + leases,
+// so it needs no ordering against the rest.
+startJobWorker()
+// Keeps every integration binding's pull on schedule (enqueues jobs only).
+startIntegrationSync()
 startGoogleWatchRenewal()
 // Automations: the event-triggered runner taps the hub above (so it needs no
 // second LISTEN), and the schedule tick claims due rows atomically. Both AFTER

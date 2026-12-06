@@ -30,22 +30,19 @@ import {
   handleGmailPush,
   handleGoogleCallback,
   handleGoogleConnect,
-  listGoogleCalendar,
   listGoogleThreads,
   sendGoogleMail,
-  syncGoogleForRequest,
   upsertGoogleCalendarEvent,
 } from "./google"
 import { attachmentSecurityHeaders } from "./headers"
 import { integrationSettingsStatus, updateIntegrationSettings } from "./integrationSettings"
+import { handleSyncRoute } from "./integrations/syncRoutes"
 import {
   closeLinearIssueForRequest,
   connectLinear,
   disconnectLinear,
   handleLinearWebhook,
   linearStatus,
-  listLinearIssues,
-  syncLinearForRequest,
   updateLinearIssueForRequest,
 } from "./linear"
 import { syncMembershipRole } from "./membership"
@@ -92,6 +89,7 @@ import {
   uploadAttachment,
 } from "./use-cases"
 import { versionInfo } from "./version"
+import { connectZero, disconnectZero, zeroStatus } from "./zero"
 
 // Security headers are applied centrally in index.ts (`withApiSecurityHeaders`),
 // so the many JSON responses below don't each have to remember them. The one
@@ -256,6 +254,9 @@ export const handleApi = async (req: Request): Promise<Response | null> => {
 
   // Per-org overrides for the connector toggles. Sibling of the connectors
   // rather than a sub-route of any one of them — the payload covers all six.
+  // Connector-agnostic sync: bindings (one-/two-way), conflicts, failed sync jobs.
+  if (seg[1] === "integrations" && seg[2] === "sync") return handleSyncRoute(req, seg)
+
   if (seg[1] === "integrations" && seg[2] === "settings" && !seg[3]) {
     if (m === "GET") return integrationSettingsStatus(req)
     if (m === "POST") return updateIntegrationSettings(req)
@@ -266,9 +267,7 @@ export const handleApi = async (req: Request): Promise<Response | null> => {
     if (seg[3] === "callback" && m === "GET") return handleGoogleCallback(req)
     if (seg[3] === "status" && m === "GET") return googleStatus(req)
     if (seg[3] === "disconnect" && m === "POST") return disconnectGoogle(req)
-    if (seg[3] === "sync" && m === "POST") return syncGoogleForRequest(req)
     if (seg[3] === "calendar" && seg[4] === "push" && m === "POST") return handleCalendarPush(req)
-    if (seg[3] === "calendar" && !seg[4] && m === "GET") return listGoogleCalendar(req)
     if (seg[3] === "calendar" && !seg[4] && m === "POST") return upsertGoogleCalendarEvent(req)
     if (seg[3] === "calendar" && seg[4] && m === "PATCH")
       return upsertGoogleCalendarEvent(req, seg[4])
@@ -297,13 +296,17 @@ export const handleApi = async (req: Request): Promise<Response | null> => {
     if (seg[3] === "connect" && m === "POST") return connectLinear(req)
     if (seg[3] === "status" && m === "GET") return linearStatus(req)
     if (seg[3] === "disconnect" && m === "POST") return disconnectLinear(req)
-    if (seg[3] === "sync" && m === "POST") return syncLinearForRequest(req)
     if (seg[3] === "webhook" && m === "POST") return handleLinearWebhook(req)
-    if (seg[3] === "issues" && !seg[4] && m === "GET") return listLinearIssues(req)
     if (seg[3] === "issues" && seg[4] && seg[5] === "close" && m === "POST")
       return closeLinearIssueForRequest(req, seg[4])
     if (seg[3] === "issues" && seg[4] && !seg[5] && m === "POST")
       return updateLinearIssueForRequest(req, seg[4])
+  }
+
+  if (seg[1] === "integrations" && seg[2] === "zero") {
+    if (seg[3] === "connect" && m === "POST") return connectZero(req)
+    if (seg[3] === "status" && m === "GET") return zeroStatus(req)
+    if (seg[3] === "disconnect" && m === "POST") return disconnectZero(req)
   }
 
   if (seg[1] === "integrations" && seg[2] === "slack") {

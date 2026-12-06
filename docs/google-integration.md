@@ -7,12 +7,8 @@
 - `GOOGLE_REDIRECT_URI`
 - `INTEGRATION_ENCRYPTION_KEY`: 32 random bytes, base64 or 64-char hex. Shared
   by every connector, not just Google. Was `GOOGLE_TOKEN_ENCRYPTION_KEY`.
-- `GOOGLE_SYNC_ENABLED`: deployment DEFAULT for the org-level sync toggle;
-  set `0` to default it off. Per-org overrides live in Settings →
-  Integrations (`org_integration_settings`) and win over this. Gates the
-  callback backfill, inbound push, and the Sync button.
 - `GOOGLE_WATCH_ENABLED`: deployment DEFAULT for Calendar watch renewal (opt-in —
-  set `1` to default it on). Per-org override as above. The hourly renewal loop
+  set `1` to default it on). Per-org override in Settings → Integrations (`org_integration_settings`) wins over this. The hourly renewal loop
   now always runs and skips orgs whose effective value is off.
 - `GOOGLE_WEBHOOK_BASE_URL`: public app origin for Calendar webhooks.
 - `GOOGLE_PUBSUB_TOPIC`, `GOOGLE_PUBSUB_VERIFICATION_TOKEN`: Gmail push only. No
@@ -96,6 +92,9 @@ at once, and only after those controls are in.
 
 ## Sync + Watches
 
+- Each member's Calendar binding starts OFF: connecting imports nothing until
+  they press "Enable sync" on the integration page (Settings → Integrations →
+  Google). Pausing it stops pulls and push-triggered fetches.
 - Calendar sync stores `nextSyncToken`; HTTP 410 clears the token and triggers full resync.
 - Calendar push carries channel headers only; handler dedupes and runs incremental sync.
 - Renewal runs hourly, per connection, for orgs whose effective

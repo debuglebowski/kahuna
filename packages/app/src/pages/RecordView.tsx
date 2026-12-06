@@ -1,6 +1,6 @@
 import type { RecordDetail } from "@kahunalabs/contract"
 import { useLiveQuery } from "@tanstack/react-db"
-import { useMutation, useQuery } from "@tanstack/react-query"
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
 import {
   Archive,
   EllipsisVertical,
@@ -8,6 +8,7 @@ import {
   Pencil,
   Trash2,
   TriangleAlert,
+  Unlink,
 } from "lucide-react"
 import { useMemo, useState } from "react"
 import { useNavigate, useParams, useSearchParams } from "react-router-dom"
@@ -77,7 +78,7 @@ export function RecordVersionViewBody({
   const { data: session } = useSession()
   const org = useFullOrg()
   const { admin } = useIsAdmin()
-  const [dialog, setDialog] = useState<"archive" | "delete" | null>(null)
+  const [dialog, setDialog] = useState<"archive" | "delete" | "stopSync" | null>(null)
 
   // All concepts — to resolve relation targets' versioningEnabled in the picker.
   const allConcepts = useQuery({ queryKey: ["concepts"], queryFn: () => api.listConcepts() })
@@ -130,6 +131,26 @@ export function RecordVersionViewBody({
     onSuccess: () => {
       setDialog(null)
       backToConcept()
+    },
+  })
+  // Where this record syncs from, if anywhere — the badge, and an admin's way to
+  // leave just this one record out of the sync.
+  const qc = useQueryClient()
+  const recordId = detail?.recordVersion.recordId
+  const syncState = useQuery({
+    queryKey: ["sync", "record", recordId],
+    queryFn: () => api.getRecordSyncState(recordId as string),
+    enabled: !!recordId,
+  })
+  const syncedFrom = syncState.data?.syncedFrom ?? []
+  const stopSync = useMutation({
+    mutationFn: (id: string) => api.stopSyncingRecord(id),
+    onSuccess: () => {
+      setDialog(null)
+      qc.invalidateQueries({ queryKey: ["sync"] })
+      // In the connector's own concept the record is archived — leave the page.
+      if (detail?.concept.managedBy) navigate("/dashboards")
+      else refetch?.()
     },
   })
   if (loading || !detail) return <Spinner />
@@ -192,6 +213,11 @@ export function RecordVersionViewBody({
             ) : (
               <Badge tone="gray">v{recordVersion.versionSeq}</Badge>
             ))}
+          {syncedFrom.map((s) => (
+            <Badge key={s.bindingId} tone="blue">
+              Synced from {s.connectorLabel}
+            </Badge>
+          ))}
         </h2>
         <div className="flex items-center gap-2">
           <DropdownMenu>
@@ -225,6 +251,12 @@ export function RecordVersionViewBody({
                   the record exists), so offering them would only ever produce an
                   error. Removing the mode, or deleting the concept, is the way out —
                   both live in concept settings, one menu item up. */}
+              {admin && syncedFrom.length > 0 && (
+                <DropdownMenuItem onSelect={() => setDialog("stopSync")}>
+                  <Unlink size={15} />
+                  Stop syncing
+                </DropdownMenuItem>
+              )}
               {!concept.singleRecord && (
                 <>
                   <DropdownMenuItem onSelect={() => setDialog("archive")}>
@@ -305,6 +337,31 @@ export function RecordVersionViewBody({
               ? archiveRecord.mutate(recordVersion.recordId)
               : archive.mutate(recordVersion)
           }
+          onCancel={() => setDialog(null)}
+        />
+      )}
+      {dialog === "stopSync" && (
+        <ConfirmDialog
+          title="Stop syncing"
+          message={
+            concept.managedBy ? (
+              <>
+                Stop syncing <strong>{label}</strong> from{" "}
+                {syncedFrom.map((s) => s.connectorLabel).join(", ")}? It's archived here and left
+                out of future syncs — bring it back under the integration's Records.
+              </>
+            ) : (
+              <>
+                Stop syncing <strong>{label}</strong> from{" "}
+                {syncedFrom.map((s) => s.connectorLabel).join(", ")}? The record stays as it is, no
+                longer updated — bring it back under the integration's Records.
+              </>
+            )
+          }
+          confirmLabel="Stop syncing"
+          pending={stopSync.isPending}
+          error={stopSync.error ? (stopSync.error as Error).message : undefined}
+          onConfirm={() => stopSync.mutate(recordVersion.recordId)}
           onCancel={() => setDialog(null)}
         />
       )}

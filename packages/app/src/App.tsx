@@ -15,7 +15,7 @@ import { Appearance } from "./pages/settings/Appearance"
 import { Authentication } from "./pages/settings/Authentication"
 import { Concepts } from "./pages/settings/Concepts"
 import { Dashboards as DashboardsSettings } from "./pages/settings/Dashboards"
-import { Integrations } from "./pages/settings/Integrations"
+import { IntegrationPage, Integrations } from "./pages/settings/Integrations"
 import { Labels } from "./pages/settings/Labels"
 import { Organization } from "./pages/settings/Organization"
 import { Permissions } from "./pages/settings/Permissions"
@@ -79,6 +79,7 @@ export function App() {
           <Route path="roles" element={<Roles />} />
           <Route path="tasks" element={<TasksSettings />} />
           <Route path="integrations" element={<Integrations />} />
+          <Route path="integrations/:id" element={<IntegrationPage />} />
           <Route path="sidebar" element={<Views />} />
           <Route path="sidebar/:id" element={<Views />} />
           <Route path="dashboards" element={<DashboardsSettings />} />

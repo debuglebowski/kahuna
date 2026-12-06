@@ -3,9 +3,15 @@ import { describe, expect, it } from "@effect/vitest"
 import { Effect } from "effect"
 import { BlobError, BlobStore, collectBytes } from "../blob/BlobStore"
 import { AttachmentService } from "../services/AttachmentService"
-import { drainBlobDeletions, flushBlobDeletions } from "../services/attachmentSql"
+import {
+  blobDeleteDedupeKey,
+  blobDeleteHandler,
+  enqueueBlobDeletions,
+  flushBlobDeletions,
+} from "../services/attachmentSql"
 import { ConceptService } from "../services/ConceptService"
 import { EventStore } from "../services/EventStore"
+import { listJobs } from "../services/jobs"
 import { RecordService } from "../services/RecordService"
 import { newOrgId, testLayer } from "./harness"
 
@@ -223,7 +229,9 @@ describe("attachment versions", () => {
 
       yield* records.purge({ recordVersionId: record.id })
       for (const k of keys) expect(yield* stored(k)).toBe(false)
-      const queued = yield* sql`SELECT 1 FROM blob_deletions WHERE ${sql.in("content_ref", keys)}`
+      const queued = yield* sql`
+        SELECT 1 FROM jobs
+        WHERE ${sql.in("dedupe_key", keys.map(blobDeleteDedupeKey))} AND status <> 'done'`
       expect(queued.length).toBe(0)
     }).pipe(Effect.provide(testLayer(newOrgId()))),
   )
@@ -242,19 +250,24 @@ describe("attachment versions", () => {
           },
         }),
       )
-      yield* sql`INSERT INTO blob_deletions (content_ref) VALUES (${key})`
+      yield* enqueueBlobDeletions(sql, null, [key])
 
       const down = { ...blob, del: () => Effect.fail(new BlobError({ message: "store down" })) }
       expect(yield* flushBlobDeletions(sql, down, [key])).toBe(0)
-      const [row] = yield* sql<{ attempts: number; last_error: string }>`
-        SELECT attempts, last_error FROM blob_deletions WHERE content_ref = ${key}`
-      expect(row).toMatchObject({ attempts: 1, last_error: "store down" })
+      const [row] = yield* sql<{ status: string; last_error: string }>`
+        SELECT status, last_error FROM jobs WHERE dedupe_key = ${blobDeleteDedupeKey(key)}`
+      expect(row).toMatchObject({ status: "pending", last_error: "store down" })
       expect(yield* stored(key)).toBe(true)
 
-      yield* drainBlobDeletions()
+      // The worker's retry runs the handler on the queued payload.
+      const [job] = yield* listJobs(sql, {
+        kind: "blob.delete",
+        status: "pending",
+        limit: 1000,
+      }).pipe(Effect.map((all) => all.filter((j) => j.dedupeKey === blobDeleteDedupeKey(key))))
+      if (!job) throw new Error("blob.delete job missing")
+      yield* blobDeleteHandler(job)
       expect(yield* stored(key)).toBe(false)
-      const left = yield* sql`SELECT 1 FROM blob_deletions WHERE content_ref = ${key}`
-      expect(left.length).toBe(0)
     }).pipe(Effect.provide(testLayer(newOrgId()))),
   )
 })

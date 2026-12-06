@@ -1,21 +1,25 @@
 import { createHash, createHmac, randomUUID, timingSafeEqual } from "node:crypto"
 import { and, eq } from "drizzle-orm"
-import { linearAuditLog, linearConnection, linearIssue, linearWebhookEvent } from "#db"
-import type { OrgScope } from "#engine"
+import { linearAuditLog, linearConnection } from "#db"
 import { db, pool } from "./db"
-import { readIntegrationSettings } from "./integrationSettings"
 import { type AuditEntry, writeAuditLog } from "./integrations/audit"
+import type { Connector, ExternalRecord } from "./integrations/connector"
 import { decryptToken, encryptToken, webhookTokenFrom } from "./integrations/crypto"
-import { connectorFailure, publicConnectorError } from "./integrations/errors"
+import { connectorFailure } from "./integrations/errors"
 import { sleepBeforeRetry } from "./integrations/http"
-import {
-  type ProvisionConceptSpec,
-  type ProvisionedConcept,
-  provisionConcept,
-  upsertRecordVersionByExternalId,
-} from "./integrations/records"
+import type { ProvisionConceptSpec } from "./integrations/records"
 import { connectionForOrgIn } from "./integrations/rows"
-import { systemScope } from "./runtime"
+import {
+  applyRemote,
+  bindingsForConnection,
+  ensureBinding,
+  inScope,
+  isLive,
+  receiveWebhook,
+  registerConnector,
+  SyncFatal,
+  syncConnection,
+} from "./integrations/sync"
 import { webhookRejected } from "./securityLog"
 import { resolveAdmin, resolveOrg } from "./session"
 
@@ -25,10 +29,14 @@ import { resolveAdmin, resolveOrg } from "./session"
  * connection per org). Unlike PostHog/Google's REST APIs, Linear is a single
  * GraphQL endpoint (`https://api.linear.app/graphql`): every call is a POST of
  * a query string + variables. `linearGraphQL` mirrors `posthogRequest` — 429/5xx
- * retry+backoff plus GraphQL-level error surfacing. Handlers: connect/status/
- * disconnect/sync (paginated issues → `linear_issue`), an HMAC-verified inbound
- * webhook, and write-back mutations. KM concept/task-substrate mapping is
- * DEFERRED — this layer only mirrors issues into a synced table.
+ * retry+backoff plus GraphQL-level error surfacing.
+ *
+ * Built on the generic connector interface (`integrations/connector.ts`): one
+ * sync object, `issue`, mirrored into the managed "Linear - Ticket" concept and
+ * keyed by Linear's issue uuid (the human `identifier` changes when an issue
+ * moves team). Pulls, the reconcile schedule, deletions, webhook → re-fetch and
+ * dedupe are all the generic machinery's; this file only talks to Linear. Plus
+ * connect/status/disconnect and the write-back mutations automations use.
  */
 
 const LINEAR_API_URL = "https://api.linear.app/graphql"
@@ -104,7 +112,7 @@ export const linearConnectionForOrg = async (orgId: string) => {
   return row?.status === "connected" ? row : null
 }
 
-const tokenFor = (conn: typeof linearConnection.$inferSelect): string => {
+const tokenFor = (conn: LinearConn): string => {
   const token = decryptToken(conn.token)
   if (!token) throw new Error("Linear connection has no API key")
   return token
@@ -114,8 +122,11 @@ const tokenFor = (conn: typeof linearConnection.$inferSelect): string => {
 
 const VIEWER_QUERY = "query { viewer { id name } }"
 
-const ISSUES_QUERY = `query Issues($after: String) {
-  issues(first: 100, after: $after) {
+// `filter` is `{}` for a full snapshot, `{ updatedAt: { gte } }` for an
+// incremental pull. Archived issues are excluded by default, which is exactly
+// what a full snapshot's deletion sweep wants.
+const ISSUES_QUERY = `query Issues($after: String, $filter: IssueFilter) {
+  issues(first: 100, after: $after, filter: $filter) {
     pageInfo { hasNextPage endCursor }
     nodes {
       id identifier title url priority updatedAt
@@ -123,6 +134,30 @@ const ISSUES_QUERY = `query Issues($after: String) {
       assignee { id name }
       team { id key }
     }
+  }
+}`
+
+// Newest first, for picking issues (Records scope).
+const BROWSE_QUERY = `query Browse($first: Int!, $after: String, $filter: IssueFilter) {
+  issues(first: $first, after: $after, filter: $filter, orderBy: updatedAt) {
+    pageInfo { hasNextPage endCursor }
+    nodes {
+      id identifier title url priority updatedAt
+      state { name type }
+      assignee { id name }
+      team { id key }
+    }
+  }
+}`
+
+// One issue, for a webhook-triggered re-fetch. `archivedAt`/`trashed` read as
+// "gone" — the same thing a full snapshot concludes from its absence.
+const ISSUE_QUERY = `query Issue($id: String!) {
+  issue(id: $id) {
+    id identifier title url priority updatedAt archivedAt trashed
+    state { name type }
+    assignee { id name }
+    team { id key }
   }
 }`
 
@@ -153,7 +188,7 @@ const ISSUE_CLOSE_QUERY = `query IssueClose($id: String!) {
 }`
 
 // The node selection every write-back must return, so its result can feed
-// straight into `upsertIssue` without a second round trip.
+// straight into `mirrorIssue` without a second round trip.
 const ISSUE_NODE_FIELDS = `id identifier title url priority updatedAt
   state { name type }
   assignee { id name }
@@ -213,57 +248,6 @@ type LinearIssueNode = {
   state?: { name?: string | null; type?: string | null } | null
   assignee?: { id?: string | null; name?: string | null } | null
   team?: { id?: string | null; key?: string | null } | null
-}
-
-const asDate = (value: string | null | undefined): Date | null => {
-  if (!value) return null
-  const d = new Date(value)
-  return Number.isNaN(d.getTime()) ? null : d
-}
-
-/** Map a Linear issue node (from sync or a webhook payload) to a row upsert. */
-async function upsertIssue(conn: typeof linearConnection.$inferSelect, node: LinearIssueNode) {
-  if (!node?.id) return
-  const values = {
-    connectionId: conn.id,
-    orgId: conn.orgId,
-    linearId: node.id,
-    identifier: node.identifier ?? null,
-    title: node.title ?? null,
-    state: node.state?.name ?? null,
-    stateType: node.state?.type ?? null,
-    assigneeId: node.assignee?.id ?? null,
-    assigneeName: node.assignee?.name ?? null,
-    teamId: node.team?.id ?? null,
-    teamKey: node.team?.key ?? null,
-    priority: typeof node.priority === "number" ? node.priority : null,
-    url: node.url ?? null,
-    updatedAt: asDate(node.updatedAt),
-    raw: node as Record<string, unknown>,
-    syncedAt: new Date(),
-  }
-  await db
-    .insert(linearIssue)
-    .values(values)
-    .onConflictDoUpdate({
-      target: [linearIssue.orgId, linearIssue.linearId],
-      set: {
-        connectionId: values.connectionId,
-        identifier: values.identifier,
-        title: values.title,
-        state: values.state,
-        stateType: values.stateType,
-        assigneeId: values.assigneeId,
-        assigneeName: values.assigneeName,
-        teamId: values.teamId,
-        teamKey: values.teamKey,
-        priority: values.priority,
-        url: values.url,
-        updatedAt: values.updatedAt,
-        raw: values.raw,
-        syncedAt: values.syncedAt,
-      },
-    })
 }
 
 // ── connect / disconnect / status ───────────────────────────────────────────
@@ -326,18 +310,17 @@ export async function connectLinear(req: Request) {
     action: "connect",
     detail: { viewerId: viewer.id },
   })
-  if ((await readIntegrationSettings(org.orgId)).linearSyncEnabled) {
-    await syncLinearConnection(connection.id).catch((error) =>
-      audit({
-        orgId: org.orgId,
-        userId: org.actor,
-        connectionId: connection.id,
-        action: "sync.initial",
-        status: "error",
-        detail: { error: String(error) },
-      }),
-    )
-  }
+  // Creates the Issue binding — off, so nothing imports until someone enables it.
+  await syncConnection(linearConnector, connection).catch((error) =>
+    audit({
+      orgId: org.orgId,
+      userId: org.actor,
+      connectionId: connection.id,
+      action: "sync.initial",
+      status: "error",
+      detail: { error: String(error) },
+    }),
+  )
   return statusPayload(req)
 }
 
@@ -366,6 +349,17 @@ const webhookUrlFor = (token: string | null | undefined): string | null => {
   return base ? `${base.replace(/\/+$/, "")}${path}` : path
 }
 
+/** Sync state lives on the bindings now; the connection's own columns only
+ *  carry connect-time errors. */
+const syncHealth = async (connectionId: string) => {
+  const bindings = await bindingsForConnection("linear", connectionId)
+  const times = bindings.map((b) => b.lastSyncAt?.getTime() ?? 0).filter((t) => t > 0)
+  return {
+    lastSyncAt: times.length > 0 ? new Date(Math.min(...times)) : null,
+    lastError: bindings.find((b) => b.lastError)?.lastError ?? null,
+  }
+}
+
 async function statusPayload(req: Request) {
   const org = await resolveOrg(req)
   if (!org.ok) return json({ error: org.code }, org.status)
@@ -380,8 +374,7 @@ async function statusPayload(req: Request) {
     connected: true,
     viewerId: connection.viewerId,
     viewerName: connection.viewerName,
-    lastSyncAt: connection.lastSyncAt,
-    lastError: connection.lastError,
+    ...(await syncHealth(connection.id)),
     webhookUrl: webhookUrlFor(connection.webhookToken),
     webhookConfigured: Boolean(connection.webhookSecret),
   })
@@ -389,7 +382,7 @@ async function statusPayload(req: Request) {
 
 export const linearStatus = (req: Request) => statusPayload(req)
 
-// ── Kahuna concept mirror (Phase 1) ────────────────────────────────────────
+// ── the connector ─────────────────────────────────────────────────────────────
 
 /** Linear's stable workflow-state taxonomy — a closed set, so it maps cleanly
  *  onto a KM `enum` field (which a Kanban widget groups into columns). Issue
@@ -400,8 +393,9 @@ const KNOWN_STATE_TYPES = new Set<string>(LINEAR_STATE_TYPES)
 /**
  * The org-local concept synced issues mirror into, so the generic List/Kanban/
  * Calendar widgets can render them. Generic data fields only — never the raw
- * payload (PII minimization). `identifier` is the unique external key the upsert
- * dedupes on. Field display names are decorative; everything keys off field ids.
+ * payload (PII minimization). Keyed by `linearId` (the issue uuid, stable);
+ * `identifier` ("ENG-123") is what records were keyed by before, so it is the
+ * adoption key that links those existing records instead of duplicating them.
  */
 const TICKET_CONCEPT: ProvisionConceptSpec = {
   name: "Linear - Ticket",
@@ -420,251 +414,291 @@ const TICKET_CONCEPT: ProvisionConceptSpec = {
     { key: "priority", name: "Priority", kind: "number" },
     { key: "url", name: "URL", kind: "text" },
     { key: "updatedAt", name: "Updated", kind: "date", icon: "📅" },
+    { key: "linearId", name: "Linear ID", kind: "text", config: { unique: true } },
   ],
 }
 
-const scopeOf = (conn: typeof linearConnection.$inferSelect): OrgScope =>
-  // A connector sync runs on no session at all — engine privilege, not a member.
-  //
-  // DELIBERATELY still exempt, unlike automations (which became scoped actors —
-  // see `actorScope`). The actor here is `conn.userId`, the id of the PERSON who
-  // connected the integration, so resolving a policy from it would make the sync
-  // inherit that member's access: a connector set up by a member would silently stop
-  // mirroring anything they cannot see. Scoping connectors properly needs a distinct
-  // connector identity (e.g. `system:connector:<kind>`), which rewrites `events.actor`
-  // for every synced row and so changes the activity feed and the one-hop automation
-  // guard. That is its own change, not a rider on this one.
-  systemScope(conn.orgId, conn.userId)
-
-/**
- * Ensure the org's Ticket concept exists and return `{ conceptId, fieldMap }`.
- * Reuses the ids already stored on the connection when present (so a later
- * concept/field rename never re-provisions); otherwise provisions once and
- * persists the ids back onto the connection row.
- */
-async function ensureTicketConcept(
-  conn: typeof linearConnection.$inferSelect,
-): Promise<ProvisionedConcept> {
-  if (conn.conceptId && conn.fieldMap && Object.keys(conn.fieldMap).length > 0) {
-    return { conceptId: conn.conceptId, fieldMap: conn.fieldMap }
-  }
-  const provisioned = await provisionConcept(scopeOf(conn), TICKET_CONCEPT)
-  await db
-    .update(linearConnection)
-    .set({ conceptId: provisioned.conceptId, fieldMap: provisioned.fieldMap })
-    .where(eq(linearConnection.id, conn.id))
-  return provisioned
-}
-
-/** Map a Linear issue node to a KM record version patch keyed by field id, via the
- *  stored field map. Only typed columns — never the raw payload. */
-const ticketFieldsFor = (
-  node: LinearIssueNode,
-  fieldMap: Record<string, string>,
-): Record<string, unknown> => {
-  const out: Record<string, unknown> = {}
-  const set = (key: string, value: unknown) => {
-    const id = fieldMap[key]
-    if (id && value !== undefined && value !== null && value !== "") out[id] = value
-  }
-  set("identifier", node.identifier)
-  set("title", node.title)
+/** A Linear issue node → the generic shape. `null` clears a field (an issue whose
+ *  assignee was removed must lose it here too); an unknown state type is left alone. */
+const issueToExternal = (node: LinearIssueNode): ExternalRecord => {
   const stateType = node.state?.type
-  if (stateType && KNOWN_STATE_TYPES.has(stateType)) set("status", stateType)
-  set("assignee", node.assignee?.name)
-  set("team", node.team?.key)
-  if (typeof node.priority === "number") set("priority", node.priority)
-  set("url", node.url)
-  set("updatedAt", node.updatedAt)
-  return out
-}
-
-/** Mirror one issue into the org's Ticket concept (idempotent, keyed by
- *  `identifier`). No-ops if the issue has no identifier to key on. */
-async function upsertTicketRecordVersion(
-  conn: typeof linearConnection.$inferSelect,
-  ticket: ProvisionedConcept,
-  node: LinearIssueNode,
-) {
-  const identifierFieldId = ticket.fieldMap.identifier
-  const identifier = node.identifier
-  if (!identifierFieldId || !identifier) return
-  await upsertRecordVersionByExternalId(scopeOf(conn), {
-    conceptId: ticket.conceptId,
-    externalFieldId: identifierFieldId,
-    externalValue: identifier,
-    fields: ticketFieldsFor(node, ticket.fieldMap),
-  })
-}
-
-// ── sync ──────────────────────────────────────────────────────────────────────
-
-export async function syncLinearForRequest(req: Request) {
-  const org = await resolveOrg(req)
-  if (!org.ok) return json({ error: org.code }, org.status)
-  const connection = await connectionForOrg(org.orgId)
-  if (!connection) return json({ error: "NO_LINEAR_CONNECTION" }, 404)
-  if (!(await readIntegrationSettings(org.orgId)).linearSyncEnabled) {
-    return json({ error: "SYNC_DISABLED" }, 403)
-  }
-  await syncLinearConnection(connection.id)
-  return json({ ok: true })
-}
-
-export async function syncLinearConnection(connectionId: string) {
-  const [connection] = await db
-    .select()
-    .from(linearConnection)
-    .where(eq(linearConnection.id, connectionId))
-    .limit(1)
-  if (connection?.status !== "connected") return
-  const token = tokenFor(connection)
-  try {
-    // Provision (or reuse) the org's Ticket concept BEFORE the first upsert, so
-    // synced issues land as record versions the generic widgets can render.
-    const ticket = await ensureTicketConcept(connection)
-    let after: string | null = null
-    let pages = 0
-    do {
-      const data: {
-        issues?: {
-          pageInfo?: { hasNextPage?: boolean; endCursor?: string | null }
-          nodes?: LinearIssueNode[]
-        }
-      } = await linearGraphQL(token, ISSUES_QUERY, { after })
-      for (const node of data.issues?.nodes ?? []) {
-        await upsertIssue(connection, node)
-        await upsertTicketRecordVersion(connection, ticket, node)
-      }
-      after = data.issues?.pageInfo?.hasNextPage ? (data.issues.pageInfo.endCursor ?? null) : null
-      pages += 1
-    } while (after && pages < 100)
-    await db
-      .update(linearConnection)
-      .set({ lastSyncAt: new Date(), lastError: null })
-      .where(eq(linearConnection.id, connection.id))
-    await audit({
-      orgId: connection.orgId,
-      userId: connection.userId,
-      connectionId: connection.id,
-      action: "sync",
-    })
-  } catch (error) {
-    await db
-      .update(linearConnection)
-      // Sanitized: this is served to every member via `…/status`.
-      .set({ lastError: publicConnectorError(error) })
-      .where(eq(linearConnection.id, connection.id))
-    throw error
+  return {
+    externalId: node.id,
+    updatedAt: node.updatedAt ? new Date(node.updatedAt) : null,
+    values: {
+      linearId: node.id,
+      identifier: node.identifier ?? null,
+      title: node.title ?? null,
+      status: stateType ? (KNOWN_STATE_TYPES.has(stateType) ? stateType : undefined) : null,
+      assignee: node.assignee?.name ?? null,
+      team: node.team?.key ?? null,
+      priority: typeof node.priority === "number" ? node.priority : null,
+      url: node.url ?? null,
+      updatedAt: node.updatedAt ?? null,
+    },
   }
 }
 
-/** Synced issues for the active org — surfaceable on record versions/widgets later. */
-export async function listLinearIssues(req: Request) {
-  const org = await resolveOrg(req)
-  if (!org.ok) return json({ error: org.code }, org.status)
-  const rows = await pool.query(
-    `SELECT linear_id, identifier, title, state, state_type, assignee_name, team_key, priority, url, updated_at, synced_at
-       FROM linear_issue
-      WHERE org_id = $1
-      ORDER BY updated_at DESC NULLS LAST
-      LIMIT 500`,
-    [org.orgId],
+type LinearConn = typeof linearConnection.$inferSelect
+
+// ── two-way push ───────────────────────────────────────────────────────────
+
+const TEAM_BY_KEY_QUERY = `query TeamByKey($key: String!) {
+  teams(filter: { key: { eq: $key } }, first: 1) { nodes { id key } }
+}`
+
+const TEAM_STATE_QUERY = `query TeamState($id: String!, $type: String!) {
+  team(id: $id) { states(filter: { type: { eq: $type } }, first: 1) { nodes { id } } }
+}`
+
+const ISSUE_TEAM_QUERY = `query IssueTeam($id: String!) { issue(id: $id) { team { id } } }`
+
+const teamIdForKey = async (conn: LinearConn, key: string) => {
+  const data = await linearGraphQL<{ teams?: { nodes?: Array<{ id: string }> } }>(
+    tokenFor(conn),
+    TEAM_BY_KEY_QUERY,
+    { key },
   )
-  return json({ issues: rows.rows })
+  const id = data.teams?.nodes?.[0]?.id
+  if (!id) throw new SyncFatal(`Linear has no team "${key}"`)
+  return id
 }
 
-// ── webhook ─────────────────────────────────────────────────────────────────
-
-type LinearWebhookBody = {
-  action?: string
-  type?: string
-  data?: (LinearIssueNode & Record<string, unknown>) | null
+/** The team's first workflow state of a state TYPE — what `status` mirrors. */
+const stateIdFor = async (conn: LinearConn, teamId: string, type: string) => {
+  const data = await linearGraphQL<{
+    team?: { states?: { nodes?: Array<{ id: string }> } }
+  }>(tokenFor(conn), TEAM_STATE_QUERY, { id: teamId, type })
+  const id = data.team?.states?.nodes?.[0]?.id
+  if (!id) throw new SyncFatal(`Linear team has no "${type}" workflow state`)
+  return id
 }
 
-/**
- * Inbound webhook receiver. The org is resolved from a per-connection `?token=`
- * (Linear's payload carries no org reference). Deliveries are then verified by
- * recomputing the HMAC-SHA256 of the raw body with the stored webhook secret and
- * timing-safe-comparing it to the `linear-signature` header. Deduped by a body
- * hash; Issue events upsert (or, on `remove`, delete) the mirrored row.
- */
-export async function handleLinearWebhook(req: Request) {
-  const url = new URL(req.url)
-  // Header preferred, `?token=` still accepted for already-wired webhooks. This
-  // token only ROUTES to the connection; the HMAC below is the authenticator.
-  const token = webhookTokenFrom(req, url)
-  if (!token) return webhookRejected("linear", req, "MISSING_TOKEN", 401)
-  const [connection] = await db
-    .select()
-    .from(linearConnection)
-    .where(and(eq(linearConnection.webhookToken, token), eq(linearConnection.status, "connected")))
-    .limit(1)
-  if (!connection) return webhookRejected("linear", req, "BAD_TOKEN", 403)
-
-  const rawText = await req.text().catch(() => "")
-  const secret = decryptToken(connection.webhookSecret)
-  if (!secret) return json({ error: "WEBHOOK_SECRET_NOT_CONFIGURED" }, 400)
-  const signature = req.headers.get("linear-signature") ?? ""
-  const expected = createHmac("sha256", secret).update(rawText).digest("hex")
-  const valid =
-    signature.length === expected.length &&
-    timingSafeEqual(Buffer.from(signature), Buffer.from(expected))
-  if (!valid) return webhookRejected("linear", req, "INVALID_SIGNATURE", 401)
-
-  // AFTER the HMAC, not after the token lookup: the signature is the
-  // authenticator here (the token only routes), so it must run for a disabled
-  // org too. 200 so Linear doesn't disable the webhook; before the dedupe insert
-  // so a redelivery after re-enabling isn't swallowed as a duplicate.
-  if (!(await readIntegrationSettings(connection.orgId)).linearSyncEnabled) {
-    return json({ ok: true })
+/** Writable ticket values → Linear's IssueCreate/IssueUpdate input. */
+const issueInput = async (
+  conn: LinearConn,
+  values: Readonly<Record<string, unknown>>,
+  currentTeamId: () => Promise<string>,
+) => {
+  const input: Record<string, unknown> = {}
+  if ("title" in values) {
+    const title = typeof values.title === "string" ? values.title.trim() : ""
+    if (!title) throw new SyncFatal("a Linear issue needs a title")
+    input.title = title
   }
-
-  let body: LinearWebhookBody = {}
-  try {
-    body = rawText ? (JSON.parse(rawText) as LinearWebhookBody) : {}
-  } catch {
-    body = {}
+  if ("priority" in values)
+    input.priority = typeof values.priority === "number" ? values.priority : 0
+  let teamId: string | null = null
+  if (typeof values.team === "string" && values.team) {
+    teamId = await teamIdForKey(conn, values.team)
+    input.teamId = teamId
   }
-  const action = typeof body.action === "string" ? body.action : null
-  const entityType = typeof body.type === "string" ? body.type : null
-  const entityId = typeof body.data?.id === "string" ? body.data.id : null
-  const dedupeKey = `sha:${connection.id}:${createHash("sha256").update(rawText).digest("base64url")}`
-
-  try {
-    await db.insert(linearWebhookEvent).values({
-      orgId: connection.orgId,
-      connectionId: connection.id,
-      dedupeKey,
-      action,
-      entityType,
-      entityId,
-      payload: body as Record<string, unknown>,
-    })
-  } catch {
-    // Unique-violation on dedupeKey → already processed; ack idempotently.
-    return json({ ok: true, deduped: true })
+  if (typeof values.status === "string" && values.status) {
+    input.stateId = await stateIdFor(conn, teamId ?? (await currentTeamId()), values.status)
   }
+  return input
+}
 
-  if (entityType === "Issue" && body.data?.id) {
-    if (action === "remove") {
-      await db
-        .delete(linearIssue)
-        .where(and(eq(linearIssue.orgId, connection.orgId), eq(linearIssue.linearId, body.data.id)))
-    } else {
-      await upsertIssue(connection, body.data)
-    }
-  }
-  await audit({
-    orgId: connection.orgId,
-    userId: connection.userId,
-    connectionId: connection.id,
-    action: "webhook",
-    subjectKind: entityType,
-    subjectId: entityId,
-    detail: { action },
-  })
-  return json({ ok: true })
+/** Re-pull overlap for incremental runs: `updatedAt >= since - 1 min`, so an
+ *  issue saved while a run was paging is never skipped. Re-applying is a no-op. */
+const INCREMENTAL_OVERLAP_MS = 60_000
+
+/** Within-run page state: Linear's cursor + the newest `updatedAt` seen so far,
+ *  which becomes the next incremental run's `since`. */
+type IssuePage = { readonly after: string | null; readonly max: string | null }
+
+export const linearConnector: Connector<LinearConn> = {
+  id: "linear",
+  label: "Linear",
+  // Disconnected → nothing to sync. Whether it syncs is each binding's own switch.
+  connection: async (id) => {
+    const [row] = await db.select().from(linearConnection).where(eq(linearConnection.id, id))
+    return row?.status === "connected" && row.token ? row : null
+  },
+  activeConnections: async () => {
+    const rows = await db
+      .select()
+      .from(linearConnection)
+      .where(eq(linearConnection.status, "connected"))
+    return rows.filter((row) => row.token)
+  },
+  ref: (conn) => ({ id: conn.id, orgId: conn.orgId, userId: conn.userId }),
+  sync: {
+    objects: [
+      {
+        type: "issue",
+        concept: TICKET_CONCEPT,
+        externalIdKey: "linearId",
+        adoptByKey: "identifier",
+        pull: async (conn, { since, page }) => {
+          const state = (page as IssuePage | null) ?? { after: null, max: null }
+          const filter =
+            typeof since === "string"
+              ? {
+                  updatedAt: {
+                    gte: new Date(Date.parse(since) - INCREMENTAL_OVERLAP_MS).toISOString(),
+                  },
+                }
+              : {}
+          const data: {
+            issues?: {
+              pageInfo?: { hasNextPage?: boolean; endCursor?: string | null }
+              nodes?: LinearIssueNode[]
+            }
+          } = await linearGraphQL(tokenFor(conn), ISSUES_QUERY, { after: state.after, filter })
+          const nodes = (data.issues?.nodes ?? []).filter((n) => n?.id)
+          let max = state.max
+          for (const n of nodes) if (n.updatedAt && (!max || n.updatedAt > max)) max = n.updatedAt
+          const after = data.issues?.pageInfo?.hasNextPage
+            ? (data.issues.pageInfo.endCursor ?? null)
+            : null
+          return {
+            records: nodes.map(issueToExternal),
+            nextPage: after ? ({ after, max } satisfies IssuePage) : null,
+            nextSince: max ?? since,
+          }
+        },
+        browse: async (conn, { search, page, limit }) => {
+          const data: {
+            issues?: {
+              pageInfo?: { hasNextPage?: boolean; endCursor?: string | null }
+              nodes?: LinearIssueNode[]
+            }
+          } = await linearGraphQL(tokenFor(conn), BROWSE_QUERY, {
+            first: limit,
+            after: page,
+            filter: search ? { title: { containsIgnoreCase: search } } : {},
+          })
+          return {
+            records: (data.issues?.nodes ?? []).filter((n) => n?.id).map(issueToExternal),
+            nextPage: data.issues?.pageInfo?.hasNextPage
+              ? (data.issues.pageInfo.endCursor ?? null)
+              : null,
+          }
+        },
+        fetchOne: async (conn, externalId) => {
+          try {
+            const data = await linearGraphQL<{
+              issue?: (LinearIssueNode & { archivedAt?: string | null; trashed?: boolean }) | null
+            }>(tokenFor(conn), ISSUE_QUERY, { id: externalId })
+            const issue = data.issue
+            if (!issue?.id || issue.archivedAt || issue.trashed) return null
+            return issueToExternal(issue)
+          } catch (e) {
+            // A deleted issue is a GraphQL "Entity not found", not an HTTP 404.
+            if (/not found/i.test(String((e as Error)?.message))) return null
+            throw e
+          }
+        },
+        push: {
+          // `assignee` is a display name (no reliable id mapping) and stays read-only.
+          writable: ["title", "status", "priority", "team"],
+          create: async (conn, values) => {
+            const input = await issueInput(conn, values, async () => {
+              throw new SyncFatal("a Linear issue needs a team")
+            })
+            if (!input.teamId) throw new SyncFatal("a Linear issue needs a team")
+            const data = await linearGraphQL<{
+              issueCreate?: { success?: boolean; issue?: LinearIssueNode | null }
+            }>(tokenFor(conn), ISSUE_CREATE_MUTATION, { input })
+            const issue = data.issueCreate?.issue
+            if (!issue?.id) throw new Error("Linear issueCreate returned no issue")
+            return issueToExternal(issue)
+          },
+          update: async (conn, issueId, changes) => {
+            const input = await issueInput(conn, changes, async () => {
+              const data = await linearGraphQL<{ issue?: { team?: { id?: string } | null } }>(
+                tokenFor(conn),
+                ISSUE_TEAM_QUERY,
+                { id: issueId },
+              )
+              const id = data.issue?.team?.id
+              if (!id) throw new SyncFatal(`Linear issue ${issueId} has no team`)
+              return id
+            })
+            const data = await linearGraphQL<IssueUpdateResult>(
+              tokenFor(conn),
+              ISSUE_UPDATE_MUTATION,
+              { id: issueId, input },
+            )
+            const issue = data.issueUpdate?.issue
+            if (!issue?.id) throw new Error("Linear issueUpdate returned no issue")
+            return issueToExternal(issue)
+          },
+        },
+      },
+    ],
+  },
+  webhook: {
+    /**
+     * The org is resolved from a per-connection token (Linear's payload carries no
+     * org reference); the HMAC-SHA256 of the raw body against `linear-signature` is
+     * the authenticator. Only Issue events matter, and only as "re-fetch this id".
+     */
+    receive: async (req, rawText) => {
+      const url = new URL(req.url)
+      // Header preferred, `?token=` still accepted for already-wired webhooks. This
+      // token only ROUTES to the connection; the HMAC below is the authenticator.
+      const token = webhookTokenFrom(req, url)
+      if (!token) return webhookRejected("linear", req, "MISSING_TOKEN", 401)
+      const [connection] = await db
+        .select()
+        .from(linearConnection)
+        .where(
+          and(eq(linearConnection.webhookToken, token), eq(linearConnection.status, "connected")),
+        )
+        .limit(1)
+      if (!connection) return webhookRejected("linear", req, "BAD_TOKEN", 403)
+      const secret = decryptToken(connection.webhookSecret)
+      if (!secret) return json({ error: "WEBHOOK_SECRET_NOT_CONFIGURED" }, 400)
+      const signature = req.headers.get("linear-signature") ?? ""
+      const expected = createHmac("sha256", secret).update(rawText).digest("hex")
+      const valid =
+        signature.length === expected.length &&
+        timingSafeEqual(Buffer.from(signature), Buffer.from(expected))
+      if (!valid) return webhookRejected("linear", req, "INVALID_SIGNATURE", 401)
+
+      let body: { action?: unknown; type?: unknown; data?: { id?: unknown } | null } = {}
+      try {
+        body = rawText ? JSON.parse(rawText) : {}
+      } catch {
+        body = {}
+      }
+      const entityType = typeof body.type === "string" ? body.type : null
+      const entityId = typeof body.data?.id === "string" ? body.data.id : null
+      const action = typeof body.action === "string" ? body.action : null
+      await audit({
+        orgId: connection.orgId,
+        userId: connection.userId,
+        connectionId: connection.id,
+        action: "webhook",
+        subjectKind: entityType,
+        subjectId: entityId,
+        detail: { action },
+      })
+      return {
+        conn: connection,
+        dedupeKey: `sha:${connection.id}:${createHash("sha256").update(rawText).digest("base64url")}`,
+        changes:
+          entityType === "Issue" && entityId ? [{ objectType: "issue", externalId: entityId }] : [],
+        summary: { action, entityType, entityId },
+      }
+    },
+  },
+}
+
+registerConnector(linearConnector)
+
+export const handleLinearWebhook = (req: Request) => receiveWebhook(linearConnector, req)
+
+/** Mirror an issue a write-back just returned, without waiting for the webhook. */
+const mirrorIssue = async (conn: LinearConn, node: LinearIssueNode) => {
+  if (!node?.id) return
+  const object = linearConnector.sync!.objects[0]!
+  const binding = await ensureBinding(linearConnector, conn, object)
+  // Off, or left out of its Records: the sync isn't ours to update.
+  if (!isLive(binding) || !(await inScope(binding, [node.id])).has(node.id)) return
+  await applyRemote(binding, linearConnector.ref(conn), issueToExternal(node))
 }
 
 // ── write-back ──────────────────────────────────────────────────────────────
@@ -677,7 +711,7 @@ type IssueUpdateResult = { issueUpdate?: { success?: boolean; issue?: LinearIssu
  * the returned issue node is re-mirrored so the local row stays consistent.
  */
 export async function updateLinearIssue(
-  conn: typeof linearConnection.$inferSelect,
+  conn: LinearConn,
   issueId: string,
   input: Record<string, unknown>,
 ): Promise<LinearIssueNode | null> {
@@ -687,7 +721,7 @@ export async function updateLinearIssue(
     input,
   })
   const issue = data.issueUpdate?.issue ?? null
-  if (issue) await upsertIssue(conn, issue)
+  if (issue) await mirrorIssue(conn, issue)
   return issue
 }
 
@@ -697,7 +731,7 @@ export async function updateLinearIssue(
  * than hardcoding a state name, then delegates to `updateLinearIssue`.
  */
 export async function closeLinearIssue(
-  conn: typeof linearConnection.$inferSelect,
+  conn: LinearConn,
   issueId: string,
 ): Promise<LinearIssueNode | null> {
   const token = tokenFor(conn)
@@ -719,7 +753,7 @@ export async function closeLinearIssue(
  * place in `TICKET_CONCEPT`, so the only trace is the audit row.
  */
 export async function commentOnLinearIssue(
-  conn: typeof linearConnection.$inferSelect,
+  conn: LinearConn,
   issueId: string,
   body: string,
 ): Promise<{ id: string; url?: string | null } | null> {
@@ -732,21 +766,21 @@ export async function commentOnLinearIssue(
 /** Create an issue. `teamId` is mandatory in Linear's schema — there is no
  *  workspace default — so the caller must resolve one (see `listLinearTeams`). */
 export async function createLinearIssue(
-  conn: typeof linearConnection.$inferSelect,
+  conn: LinearConn,
   input: { teamId: string; title: string; description?: string },
 ): Promise<LinearIssueNode | null> {
   const data = await linearGraphQL<{
     issueCreate?: { success?: boolean; issue?: LinearIssueNode | null }
   }>(tokenFor(conn), ISSUE_CREATE_MUTATION, { input })
   const issue = data.issueCreate?.issue ?? null
-  if (issue) await upsertIssue(conn, issue)
+  if (issue) await mirrorIssue(conn, issue)
   return issue
 }
 
 /** The workspace's teams, for a `createIssue` team picker. Not cached in a table:
  *  teams are few and change rarely, and a cache would be one more thing to sync. */
 export async function listLinearTeams(
-  conn: typeof linearConnection.$inferSelect,
+  conn: LinearConn,
 ): Promise<Array<{ id: string; key: string; name: string }>> {
   const data = await linearGraphQL<{
     teams?: { nodes?: Array<{ id: string; key: string; name: string }> }
@@ -766,7 +800,7 @@ type LinearUserNode = { id: string; name?: string | null; email?: string | null 
  * Comparison is case-insensitive — addresses are, and KM does not normalize.
  */
 export async function linearUserIdForEmail(
-  conn: typeof linearConnection.$inferSelect,
+  conn: LinearConn,
   email: string,
 ): Promise<string | null> {
   const token = tokenFor(conn)
@@ -799,29 +833,21 @@ export async function linearUserIdForEmail(
 
 /**
  * Linear's global issue uuid for a KM record, or null when the record isn't a
- * mirrored ticket.
- *
- * TWO HOPS, because the mirror and the API disagree about identity: the Ticket
- * concept keys record versions on the human `identifier` ("ENG-123"), while every
- * GraphQL mutation wants the uuid. `linear_issue` is the only place both live
- * side by side, and `linear_issue_org_identifier_idx` covers the lookup.
+ * mirrored ticket. The link IS the identity: no field lookup, no second table.
  */
 export async function linearIssueIdForRecordVersion(
-  conn: typeof linearConnection.$inferSelect,
-  recordVersion: { readonly conceptId: string; readonly state: Record<string, unknown> },
+  conn: LinearConn,
+  recordVersion: { readonly recordId: string },
 ): Promise<string | null> {
-  // Guard first: an automation can be pointed at any concept, and a non-ticket
-  // record must read as "not applicable", not as a failed lookup.
-  if (!conn.conceptId || recordVersion.conceptId !== conn.conceptId) return null
-  const identifierFieldId = conn.fieldMap.identifier
-  if (!identifierFieldId) return null
-  const identifier = recordVersion.state[identifierFieldId]
-  if (typeof identifier !== "string" || !identifier) return null
-  const { rows } = await pool.query<{ linear_id: string }>(
-    `SELECT linear_id FROM linear_issue WHERE org_id = $1 AND identifier = $2 LIMIT 1`,
-    [conn.orgId, identifier],
+  const { rows } = await pool.query<{ external_id: string }>(
+    `SELECT l.external_id FROM integration_link l
+       JOIN integration_binding b ON b.id = l.binding_id
+      WHERE b.connector = 'linear' AND b.connection_id = $1 AND b.object_type = 'issue'
+        AND l.record_id = $2 AND l.external_id IS NOT NULL AND l.remote_deleted_at IS NULL
+      LIMIT 1`,
+    [conn.id, recordVersion.recordId],
   )
-  return rows[0]?.linear_id ?? null
+  return rows[0]?.external_id ?? null
 }
 
 export async function updateLinearIssueForRequest(req: Request, issueId: string) {
