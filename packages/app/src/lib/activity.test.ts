@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest"
-import { type ActivityResolvers, clip, eventDetails, eventSnippet } from "./activity"
+import { type ActivityResolvers, clip, eventDetails, eventSnippet, viaLabel } from "./activity"
 
 const r: ActivityResolvers = {
   fieldName: (id) => ({ f1: "Name", f2: "Status" })[id],
@@ -136,5 +136,15 @@ describe("eventDetails", () => {
   it("is empty for payload-free events", () => {
     expect(eventDetails("RecordVersionArchived", {}, r)).toEqual([])
     expect(eventDetails("RecordRestored", undefined, r)).toEqual([])
+  })
+})
+
+describe("viaLabel", () => {
+  it("names a known connector, falls back to the id, null when direct", () => {
+    expect(viaLabel("zero")).toBe("via Zero")
+    expect(viaLabel("google.calendar")).toBe("via Google Calendar")
+    expect(viaLabel("acme")).toBe("via acme")
+    expect(viaLabel(null)).toBeNull()
+    expect(viaLabel(undefined)).toBeNull()
   })
 })

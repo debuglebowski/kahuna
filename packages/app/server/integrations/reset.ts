@@ -89,7 +89,7 @@ export const resetBinding = async (orgId: string, bindingId: string, actor: stri
 }
 
 /** Purge every version of a lineage. False when the engine refuses (still referenced). */
-const purgeRecord = async (orgId: string, actor: string, recordId: string) => {
+const purgeRecord = async (orgId: string, actor: string, connector: string, recordId: string) => {
   const versions = await pool.query<{ id: string }>(
     `SELECT id FROM record_versions WHERE org_id = $1 AND record_id = $2 ORDER BY version_seq DESC`,
     [orgId, recordId],
@@ -97,7 +97,7 @@ const purgeRecord = async (orgId: string, actor: string, recordId: string) => {
   for (const v of versions.rows) {
     try {
       await runEngineOrThrow(
-        systemScope(orgId, actor),
+        systemScope(orgId, actor, connector),
         Effect.flatMap(RecordService, (r) => r.purge({ recordVersionId: v.id })),
       )
     } catch {
@@ -121,12 +121,13 @@ export const runReset = async (
     const batch = await pool.query<{
       id: string
       org_id: string
+      connector: string
       record_id: string
       exists: boolean
       ours: boolean
       shared: boolean
     }>(
-      `SELECT l.id, l.org_id, l.record_id::text AS record_id, r.id IS NOT NULL AS exists,
+      `SELECT l.id, l.org_id, b.connector, l.record_id::text AS record_id, r.id IS NOT NULL AS exists,
               r.id IS NOT NULL AND ${OURS} AS ours, ${SHARED} AS shared
          FROM integration_link l
          JOIN integration_binding b ON b.id = l.binding_id
@@ -148,7 +149,7 @@ export const runReset = async (
             [link.record_id, bindingId],
           )
           kept++
-        } else if (await purgeRecord(link.org_id, actor, link.record_id)) purged++
+        } else if (await purgeRecord(link.org_id, actor, link.connector, link.record_id)) purged++
         else {
           kept++
           refused++

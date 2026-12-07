@@ -206,9 +206,10 @@ export const sessionScope = (
  * backfills. Sees everything, so it must never be reachable from a user request —
  * `grep 'role: "system"'` should only ever match this function.
  */
-export const systemScope = (orgId: string, actor: string): OrgScope => ({
+export const systemScope = (orgId: string, actor: string, via?: string): OrgScope => ({
   orgId,
   actor,
+  ...(via ? { via } : {}),
   role: "system",
   // Explicit rather than absent: this caller is exempt from the access model, not
   // merely un-resolved. The two mean different things to `decide()`.

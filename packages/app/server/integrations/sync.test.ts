@@ -222,6 +222,28 @@ describe("generic sync", () => {
     expect(Object.keys((await records(binding.conceptId!, binding.fieldMap)).live).length).toBe(5)
   })
 
+  it("every synced write is stamped via the connector, attributed to the connecting member", async () => {
+    const { binding, put, store, conn } = await setup()
+    put({ id: "v1", name: "Acme", stage: "lead" })
+    await runPull(binding.id)
+    store.delete("v1")
+    await runFetch(binding.id, "v1")
+    const ev = await pool.query<{ event_type: string; actor: string; via: string | null }>(
+      `SELECT e.event_type, e.actor, e.via FROM events e
+        WHERE e.subject_id IN (SELECT id FROM record_versions WHERE concept_id = $1
+                               UNION SELECT id FROM records WHERE concept_id = $1)
+        ORDER BY e.id`,
+      [binding.conceptId],
+    )
+    expect(ev.rows.map((r) => r.event_type)).toEqual(
+      expect.arrayContaining(["RecordVersionCreated", "RecordArchived"]),
+    )
+    for (const row of ev.rows) {
+      expect(row.via).toBe(binding.connector)
+      expect(row.actor).toBe(conn().userId)
+    }
+  })
+
   it("a fetch of a deleted object archives its record", async () => {
     const { binding, put, store } = await setup()
     put({ id: "z", name: "Z", stage: null })

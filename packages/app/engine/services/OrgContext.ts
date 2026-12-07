@@ -48,6 +48,12 @@ export interface OrgScope {
    * tick keep working without one.
    */
   readonly policy?: PolicySet
+  /**
+   * The channel this caller's changes arrive through when they are not the
+   * actor's own hand — a connector id (`zero`, `google.calendar`) for synced
+   * writes. Stamped onto every event as `events.via`; absent = direct.
+   */
+  readonly via?: string
 }
 
 export class OrgContext extends Context.Service<OrgContext, OrgScope>()("engine/OrgContext") {}

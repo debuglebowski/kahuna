@@ -9,6 +9,7 @@ import {
   eventSnippet,
   humanizeEventType,
   relativeTime,
+  viaLabel,
 } from "@/lib/activity"
 import { api, type DashboardWidget, type FeedItem } from "@/lib/api"
 import { taskStatusesCollection } from "@/lib/collections"
@@ -122,7 +123,10 @@ export function ActivityWidget({ widget }: { widget: Activity }) {
                 >
                   <span className="font-medium text-foreground">
                     {e.actor ? memberLabel(byUser.get(e.actor)) : "System"}
-                  </span>{" "}
+                  </span>
+                  {viaLabel(e.via) && (
+                    <span className="text-muted-foreground"> {viaLabel(e.via)}</span>
+                  )}{" "}
                   <span className="text-muted-foreground">{eventLabel(e.eventType)}</span>
                   {snippet && <span className="text-muted-foreground/70"> — {snippet}</span>}
                 </button>
@@ -162,7 +166,10 @@ export function ActivityWidget({ widget }: { widget: Activity }) {
               >
                 <span className="font-medium text-foreground">
                   {e.actor ? memberLabel(member) : "System"}
-                </span>{" "}
+                </span>
+                {viaLabel(e.via) && (
+                  <span className="text-muted-foreground"> {viaLabel(e.via)}</span>
+                )}{" "}
                 <span className="text-muted-foreground">{eventLabel(e.eventType)}</span>
                 {snippet && (
                   <span className="block truncate text-xs text-muted-foreground/80">{snippet}</span>

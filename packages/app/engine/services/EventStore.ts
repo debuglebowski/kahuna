@@ -50,7 +50,7 @@ export interface AppendInput {
 /**
  * The low-level event primitive: the ONLY reader/writer of the `events` table.
  * `append` assumes it is called inside a `sql.withTransaction` (so the event and
- * the projection write commit atomically). It stamps `actor` from OrgContext and
+ * the projection write commit atomically). It stamps `actor` (and `via`) from OrgContext and
  * `occurred_at` from the Effect Clock (so TestClock controls event time).
  */
 export class EventStore extends Context.Service<EventStore>()("engine/EventStore", {
@@ -59,12 +59,12 @@ export class EventStore extends Context.Service<EventStore>()("engine/EventStore
 
     const append = (input: AppendInput): Effect.Effect<EngineEvent, never, OrgContext> =>
       Effect.gen(function* () {
-        const { orgId, actor } = yield* OrgContext
+        const { orgId, actor, via = null } = yield* OrgContext
         const millis = yield* Clock.currentTimeMillis
         const occurredAt = new Date(millis)
         const rows = yield* sql<{ readonly id: number | string; readonly occurred_at: Date }>`
-          INSERT INTO events (org_id, occurred_at, actor, subject_kind, subject_id, event_type, payload)
-          VALUES (${orgId}, ${occurredAt}, ${actor}, ${input.subjectKind}, ${input.subjectId}, ${input.eventType}, ${sql.json(input.payload)})
+          INSERT INTO events (org_id, occurred_at, actor, via, subject_kind, subject_id, event_type, payload)
+          VALUES (${orgId}, ${occurredAt}, ${actor}, ${via}, ${input.subjectKind}, ${input.subjectId}, ${input.eventType}, ${sql.json(input.payload)})
           RETURNING id, occurred_at`
         const row = rows[0]!
         // Emit the live-sync envelope on the SAME (transaction) connection via a
@@ -88,6 +88,7 @@ export class EventStore extends Context.Service<EventStore>()("engine/EventStore
           orgId,
           occurredAt: row.occurred_at,
           actor,
+          via,
           subjectKind: input.subjectKind,
           subjectId: input.subjectId,
           eventType: input.eventType,

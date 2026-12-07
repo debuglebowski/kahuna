@@ -9,6 +9,7 @@ const ev = (id: number, payload: EventPayload, occurredAt = new Date(0)): Engine
   orgId: "o",
   occurredAt,
   actor: "a",
+  via: null,
   subjectKind: "recordVersion",
   subjectId: "i",
   eventType: payload._tag,

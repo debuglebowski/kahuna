@@ -511,7 +511,7 @@ const googleScopeOf = (conn: typeof googleConnection.$inferSelect): OrgScope =>
   // connector identity (e.g. `system:connector:<kind>`), which rewrites `events.actor`
   // for every synced row and so changes the activity feed and the one-hop automation
   // guard. That is its own change, not a rider on this one.
-  systemScope(conn.orgId, conn.userId)
+  systemScope(conn.orgId, conn.userId, googleCalendarConnector.id)
 
 /** A Google event → the generic shape. Google omits empty fields, and an event
  *  resource is always complete, so an absent value means "cleared" (null). */

@@ -324,7 +324,7 @@ export async function bulkImport(
       skipped += 1
       continue
     }
-    const res = await runEngine(scope, createRecord(conceptId, fields))
+    const res = await runEngine({ ...scope, via: "apollo" }, createRecord(conceptId, fields))
     if (res.ok) created.push(res.data.id)
     else errors.push({ index: i, code: res.code })
   }
@@ -574,7 +574,11 @@ export async function enrichRecordForRequest(req: Request) {
   if (fields.length === 0)
     return json({ ok: true, matched: true, updated: false, cached, fields: [], enrichment: person })
 
-  const updRes = await runEngine(scope, updateRecord(recordVersionId, instRes.data.version, patch))
+  // The member asked for it, but the values are Apollo's: stamp the channel.
+  const updRes = await runEngine(
+    { ...scope, via: "apollo" },
+    updateRecord(recordVersionId, instRes.data.version, patch),
+  )
   if (!updRes.ok) return json({ error: updRes.code, detail: updRes.detail }, updRes.status)
   await audit({
     orgId: org.orgId,

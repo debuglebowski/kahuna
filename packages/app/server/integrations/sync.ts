@@ -86,10 +86,12 @@ export const objectOf = (connector: AnyConnector, type: string): AnySyncObject =
 
 /**
  * Synced writes run on no session, attributed to the member who connected (so
- * the activity feed and automations see a person, as they always have). Exempt
- * from the access model on purpose — see the note on `systemScope`.
+ * the activity feed and automations see a person, as they always have) and
+ * stamped `via` the connector, so the log tells a sync from that person's own
+ * edit. Exempt from the access model on purpose — see the note on `systemScope`.
  */
-export const scopeFor = (ref: ConnectionRef) => systemScope(ref.orgId, ref.userId)
+export const scopeFor = (ref: ConnectionRef, connector: string) =>
+  systemScope(ref.orgId, ref.userId, connector)
 
 // ── bindings ──────────────────────────────────────────────────────────────────
 
@@ -239,7 +241,7 @@ export const provisionBinding = async (
   object: AnySyncObject,
 ): Promise<Binding> => {
   const ref = connector.ref(conn)
-  const provisioned = await provisionConcept(scopeFor(ref), object.concept)
+  const provisioned = await provisionConcept(scopeFor(ref, connector.id), object.concept)
   const updated = await pool.query<BindingRow>(
     `UPDATE integration_binding SET concept_id = $2, field_map = $3, match_key = NULL,
             updated_at = now()
@@ -378,7 +380,7 @@ export const applyRemote = async (
 ): Promise<"created" | "updated" | "unchanged"> => {
   if (!binding.conceptId) throw new SyncFatal(`binding ${binding.id} has no concept`)
   const conceptId = binding.conceptId
-  const scope = scopeFor(ref)
+  const scope = scopeFor(ref, binding.connector)
   const incoming = toFieldState(binding, ext)
   const idFieldId = binding.fieldMap[adoptionKeysOf(binding).externalIdKey]
   if (idFieldId) incoming[idFieldId] = ext.externalId
@@ -501,7 +503,7 @@ export const applyRemoteDeletion = async (
   const archive = shared.rowCount === 0 && !(await isMemberConcept(binding))
   if (archive)
     await runEngineOrThrow(
-      scopeFor(ref),
+      scopeFor(ref, binding.connector),
       Effect.flatMap(RecordService, (r) => r.archiveRecord({ recordId })).pipe(
         // Already gone locally (purged): the link is all that's left to settle.
         Effect.catchTag("RecordNotFound", () => Effect.void),

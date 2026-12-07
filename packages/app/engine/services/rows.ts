@@ -135,6 +135,7 @@ export interface EventRow {
   readonly org_id: string
   readonly occurred_at: Date
   readonly actor: string | null
+  readonly via: string | null
   readonly subject_kind: string
   readonly subject_id: string
   readonly event_type: string
@@ -607,6 +608,7 @@ export const toEvent = (r: EventRow): EngineEvent => ({
   orgId: r.org_id,
   occurredAt: r.occurred_at,
   actor: r.actor,
+  via: r.via ?? null,
   subjectKind: r.subject_kind as SubjectKind,
   subjectId: r.subject_id,
   eventType: r.event_type,

@@ -453,7 +453,7 @@ export async function handleClayCallback(req: Request) {
 
   // No session here: the callback is routed by `?cid=` and authenticated by the
   // shared secret above, so it acts with engine privilege, not a member's.
-  const scope = systemScope(connection.orgId, connection.userId)
+  const scope = systemScope(connection.orgId, connection.userId, "clay")
   const correlationId =
     (typeof body._km_correlation_id === "string" && body._km_correlation_id) ||
     (typeof body.correlationId === "string" && body.correlationId) ||

@@ -4,6 +4,21 @@
  * from the raw event payload, and format timestamps. Kept testable.
  */
 
+/** Display names for the channels an event can arrive `via` (connector ids). */
+const VIA_LABELS: Record<string, string> = {
+  zero: "Zero",
+  linear: "Linear",
+  "google.calendar": "Google Calendar",
+  apollo: "Apollo",
+  clay: "Clay",
+  posthog: "PostHog",
+  slack: "Slack",
+}
+
+/** "via Zero" for an event an integration made on the actor's behalf; null when direct. */
+export const viaLabel = (via: string | null | undefined): string | null =>
+  via ? `via ${VIA_LABELS[via] ?? via}` : null
+
 /** Human phrase for an event type. Falls back to a de-camel/snake-cased label. */
 const LABELS: Record<string, string> = {
   RecordVersionCreated: "created this record",

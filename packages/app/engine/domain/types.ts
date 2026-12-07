@@ -1447,6 +1447,9 @@ export interface EngineEvent {
   readonly orgId: OrgId
   readonly occurredAt: Date
   readonly actor: string | null
+  /** Channel the change came through (`events.via`): a connector id for synced
+   *  writes, null for a direct change. */
+  readonly via: string | null
   readonly subjectKind: SubjectKind
   readonly subjectId: Id
   readonly eventType: string

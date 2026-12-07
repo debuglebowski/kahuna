@@ -7,6 +7,7 @@ import {
   eventLabel,
   eventSnippet,
   relativeTime,
+  viaLabel,
 } from "../../lib/activity"
 import type { Field } from "../../lib/api"
 import {
@@ -98,7 +99,10 @@ export function ActivityFeed({
               <span className="min-w-0 flex-1 truncate">
                 <span className="font-medium text-foreground">
                   {ev.actor ? memberLabel(member) : "System"}
-                </span>{" "}
+                </span>
+                {viaLabel(ev.via) && (
+                  <span className="text-muted-foreground"> {viaLabel(ev.via)}</span>
+                )}{" "}
                 <span className="text-muted-foreground">{eventLabel(ev.eventType)}</span>
                 {snippet && <span className="text-muted-foreground/70"> — {snippet}</span>}
               </span>

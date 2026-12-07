@@ -373,6 +373,10 @@ export const events = pgTable(
     orgId: text("org_id").notNull(),
     occurredAt: timestamp("occurred_at", { withTimezone: true }).notNull().defaultNow(),
     actor: text("actor"),
+    /** The channel a change came through when not the actor's own hand — an
+     *  integration's connector id (`zero`, `google.calendar`) for synced writes,
+     *  which stay attributed to the member who connected. NULL = direct. */
+    via: text("via"),
     subjectKind: text("subject_kind").notNull(),
     subjectId: uuid("subject_id").notNull(),
     eventType: text("event_type").notNull(),

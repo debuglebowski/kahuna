@@ -494,6 +494,9 @@ export const FeedItem = Schema.Struct({
   id: Schema.Number,
   occurredAt: Schema.DateFromString,
   actor: Schema.NullOr(Schema.String),
+  /** Channel the change came through — a connector id (`zero`, `apollo`) when an
+   *  integration made it on the actor's behalf; null/absent = direct. */
+  via: Schema.optional(Schema.NullOr(Schema.String)),
   eventType: Schema.String,
   subjectKind: Schema.String,
   subjectId: Schema.String,
