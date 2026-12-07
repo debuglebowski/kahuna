@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto"
+import type { GoogleStatus } from "@kahunalabs/contract"
 import { and, eq } from "drizzle-orm"
 import {
   googleAuditLog,
@@ -35,6 +36,7 @@ import {
   provisionConcept,
   upsertRecordVersionByExternalId,
 } from "./integrations/records"
+import { IntegrationRefused } from "./integrations/refused"
 import {
   applyRemote,
   applyRemoteDeletion,
@@ -120,8 +122,9 @@ const hasGoogleCapability = (scopeText: string | null | undefined, id: string) =
  * param can only NARROW that set (request fewer scopes); it can never add one the
  * org has not enabled, so a crafted connect URL can't widen the consent.
  */
-const scopesForRequest = (url: URL, enabled: readonly string[]) => {
-  const requested = url.searchParams.getAll("capability")
+/** The scopes to ask for: the requested capabilities among the enabled ones
+ *  (none requested = every enabled one). */
+const scopesForCapabilities = (requested: readonly string[], enabled: readonly string[]) => {
   const ids =
     requested.length > 0
       ? enabled.filter((id) => expandCapabilities(GOOGLE_CAPABILITIES, requested).includes(id))
@@ -216,21 +219,34 @@ async function accessTokenFor(connectionId: string): Promise<string> {
   return token
 }
 
-export async function handleGoogleConnect(req: Request) {
-  const org = await resolveOrg(req)
-  if (!org.ok) return json({ error: org.code }, org.status)
-  const c = requireConfig()
-  const url = new URL(req.url)
+/**
+ * Start the caller's own Google OAuth: returns the consent URL to open in a
+ * browser signed in as the same user (the callback checks it is them).
+ */
+export async function startGoogleConnect(
+  orgId: string,
+  actor: string,
+  input: { readonly returnTo?: string | null; readonly capabilities?: readonly string[] },
+): Promise<{ url: string }> {
+  const c = config()
+  if (!c.clientId || !c.clientSecret)
+    throw new IntegrationRefused(
+      "NOT_CONFIGURED",
+      409,
+      "GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET are not set on the server",
+    )
+  const scopes = scopesForCapabilities(
+    input.capabilities ?? [],
+    await readEnabledCapabilitiesFor(orgId, "google"),
+  )
+  if (scopes.length === 0) throw new IntegrationRefused("NO_CAPABILITIES_ENABLED", 400)
   const state = randomUUID()
-  const scopes = scopesForRequest(url, await readEnabledCapabilitiesFor(org.orgId, "google"))
-  if (scopes.length === 0) return json({ error: "NO_CAPABILITIES_ENABLED" }, 400)
-  const returnTo = url.searchParams.get("returnTo") || "/settings/integrations"
   await db.insert(googleOAuthState).values({
     state,
-    orgId: org.orgId,
-    userId: org.actor,
+    orgId,
+    userId: actor,
     scopes: scopes.join(" "),
-    returnTo,
+    returnTo: input.returnTo || "/settings/integrations",
     expiresAt: new Date(Date.now() + 10 * 60_000),
   })
   const authUrl = new URL(GOOGLE_AUTH_URL)
@@ -241,7 +257,7 @@ export async function handleGoogleConnect(req: Request) {
   authUrl.searchParams.set("state", state)
   authUrl.searchParams.set("access_type", "offline")
   authUrl.searchParams.set("prompt", "consent")
-  return redirect(authUrl.toString())
+  return { url: authUrl.toString() }
 }
 
 export async function handleGoogleCallback(req: Request) {
@@ -366,15 +382,14 @@ async function hydrateGoogleProfile(connectionId: string) {
     })
 }
 
-export async function disconnectGoogle(req: Request) {
-  const org = await resolveOrg(req)
-  if (!org.ok) return json({ error: org.code }, org.status)
+/** The caller's own Google connection: drops its tokens and calendar watch. */
+export async function disconnectGoogle(orgId: string, actor: string): Promise<void> {
   const [connection] = await db
     .select()
     .from(googleConnection)
-    .where(and(eq(googleConnection.orgId, org.orgId), eq(googleConnection.userId, org.actor)))
+    .where(and(eq(googleConnection.orgId, orgId), eq(googleConnection.userId, actor)))
     .limit(1)
-  if (!connection) return json({ ok: true })
+  if (!connection) return
   await stopCalendarWatch(connection.id).catch(() => undefined)
   await db
     .update(googleConnection)
@@ -386,28 +401,29 @@ export async function disconnectGoogle(req: Request) {
       disconnectedAt: new Date(),
     })
     .where(eq(googleConnection.id, connection.id))
-  await audit({
-    orgId: org.orgId,
-    userId: org.actor,
-    connectionId: connection.id,
-    action: "disconnect",
-  })
-  return json({ ok: true })
+  await audit({ orgId, userId: actor, connectionId: connection.id, action: "disconnect" })
 }
 
-export async function googleStatus(req: Request) {
-  const org = await resolveOrg(req)
-  if (!org.ok) return json({ error: org.code }, org.status)
-  // `configured` reflects server-side OAuth credentials: without them the
-  // Connect flow can't start, so the UI shows the integration as disabled.
+/** The caller's own Google connection. `configured` = the server has OAuth
+ *  credentials; without them Connect can't start. */
+export async function googleStatus(orgId: string, actor: string): Promise<GoogleStatus> {
   const c = config()
   const configured = Boolean(c.clientId && c.clientSecret)
   const [connection] = await db
     .select()
     .from(googleConnection)
-    .where(and(eq(googleConnection.orgId, org.orgId), eq(googleConnection.userId, org.actor)))
+    .where(and(eq(googleConnection.orgId, orgId), eq(googleConnection.userId, actor)))
     .limit(1)
-  if (!connection) return json({ configured, connected: false })
+  if (!connection)
+    return {
+      configured,
+      connected: false,
+      email: null,
+      scopes: [],
+      lastSyncAt: null,
+      lastError: null,
+      calendarWatchExpiresAt: null,
+    }
   const [calendar] = await db
     .select()
     .from(googleCalendarSync)
@@ -416,15 +432,16 @@ export async function googleStatus(req: Request) {
   // Calendar health lives on its sync binding; the connection row's own fields
   // cover token refresh failures and the (disabled) Gmail sync.
   const [binding] = await bindingsForConnection(googleCalendarConnector.id, connection.id)
-  return json({
+  const lastSyncAt = binding?.lastSyncAt ?? connection.lastSyncAt
+  return {
     configured,
     connected: connection.status === "connected",
     email: connection.email,
     scopes: splitGrantedScopes(connection.scopes),
-    lastSyncAt: binding?.lastSyncAt ?? connection.lastSyncAt,
+    lastSyncAt: lastSyncAt?.toISOString() ?? null,
     lastError: connection.lastError ?? binding?.lastError ?? null,
-    calendarWatchExpiresAt: calendar?.watchExpiresAt ?? null,
-  })
+    calendarWatchExpiresAt: calendar?.watchExpiresAt?.toISOString() ?? null,
+  }
 }
 
 export async function syncGoogleConnection(connectionId: string) {

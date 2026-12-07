@@ -9,7 +9,7 @@ import { makeRuntime } from "../transport.ts"
 
 /** Read a secret without echoing it. Falls back to a plain read when stdin is
  *  not a TTY (a pipe), which is how CI supplies it. */
-const prompt = async (question: string, secret = false): Promise<string> => {
+export const prompt = async (question: string, secret = false): Promise<string> => {
   const rl = createInterface({ input: process.stdin, output: process.stderr, terminal: !secret })
   try {
     if (!secret) return (await rl.question(question)).trim()

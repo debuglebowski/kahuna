@@ -3,75 +3,42 @@ import { and, eq, sql } from "drizzle-orm"
 import { member, organization, user } from "#db"
 import { MAX_UPLOAD_BYTES, type UploadOwner } from "#engine"
 import { queryAnalytics } from "./analytics"
-import {
-  apolloStatus,
-  connectApollo,
-  disconnectApollo,
-  enrichRecordForRequest,
-  importForRequest,
-  searchForRequest,
-} from "./apollo"
+import { enrichRecordForRequest, importForRequest, searchForRequest } from "./apollo"
 import { attachmentResponse } from "./attachmentResponse"
 import { auth } from "./auth"
-import {
-  clayStatus,
-  connectClay,
-  disconnectClay,
-  enrichForRequest as enrichClayForRequest,
-  handleClayCallback,
-} from "./clay"
+import { enrichForRequest as enrichClayForRequest, handleClayCallback } from "./clay"
 import { approveDevice, devicePage, pollDevice, startDevice } from "./cli-auth"
 import { db, pool } from "./db"
 import {
-  disconnectGoogle,
   getGoogleThread,
-  googleStatus,
   handleCalendarPush,
   handleGmailPush,
   handleGoogleCallback,
-  handleGoogleConnect,
   listGoogleThreads,
   sendGoogleMail,
   upsertGoogleCalendarEvent,
 } from "./google"
 import { attachmentSecurityHeaders } from "./headers"
-import { integrationSettingsStatus, updateIntegrationSettings } from "./integrationSettings"
-import { handleSyncRoute } from "./integrations/syncRoutes"
 import {
   closeLinearIssueForRequest,
-  connectLinear,
-  disconnectLinear,
   handleLinearWebhook,
-  linearStatus,
   updateLinearIssueForRequest,
 } from "./linear"
 import { syncMembershipRole } from "./membership"
 import { canConfigure } from "./policy"
-import {
-  connectPosthog,
-  disconnectPosthog,
-  handlePosthogWebhook,
-  listPosthogPersons,
-  posthogStatus,
-  syncPosthogForRequest,
-} from "./posthog"
+import { handlePosthogWebhook, listPosthogPersons, syncPosthogForRequest } from "./posthog"
 import { fromBrowser } from "./rpcProtocol"
 import type { UseCaseResult } from "./runtime"
 import { clientIp, routeOf, securityEvent } from "./securityLog"
 import { logDenied, resolveOrg, resolveOwner, roleOf, runScoped } from "./session"
 import {
-  disconnectSlack,
-  disconnectSlackUser,
   handleInteractivity,
   handleSlackCallback,
-  handleSlackConnect,
   handleSlackEvents,
-  handleSlackUserConnect,
   handleSlashCommand,
   listSlackChannels,
   postSlackMessageAsMeForRequest,
   postSlackMessageForRequest,
-  slackStatus,
   syncSlackForRequest,
 } from "./slack"
 import {
@@ -89,7 +56,6 @@ import {
   uploadAttachment,
 } from "./use-cases"
 import { versionInfo } from "./version"
-import { connectZero, disconnectZero, zeroStatus } from "./zero"
 
 // Security headers are applied centrally in index.ts (`withApiSecurityHeaders`),
 // so the many JSON responses below don't each have to remember them. The one
@@ -252,21 +218,11 @@ export const handleApi = async (req: Request): Promise<Response | null> => {
     if (seg[2] === "device" && seg[3] === "poll" && m === "POST") return pollDevice(req)
   }
 
-  // Per-org overrides for the connector toggles. Sibling of the connectors
-  // rather than a sub-route of any one of them — the payload covers all six.
-  // Connector-agnostic sync: bindings (one-/two-way), conflicts, failed sync jobs.
-  if (seg[1] === "integrations" && seg[2] === "sync") return handleSyncRoute(req, seg)
-
-  if (seg[1] === "integrations" && seg[2] === "settings" && !seg[3]) {
-    if (m === "GET") return integrationSettingsStatus(req)
-    if (m === "POST") return updateIntegrationSettings(req)
-  }
-
+  // Connect / status / disconnect and the per-org settings are RPCs
+  // (contract.ts); what stays here is what a third party or a browser redirect
+  // calls: OAuth callbacks, webhooks, and the older per-connector actions.
   if (seg[1] === "integrations" && seg[2] === "google") {
-    if (seg[3] === "connect" && m === "GET") return handleGoogleConnect(req)
     if (seg[3] === "callback" && m === "GET") return handleGoogleCallback(req)
-    if (seg[3] === "status" && m === "GET") return googleStatus(req)
-    if (seg[3] === "disconnect" && m === "POST") return disconnectGoogle(req)
     if (seg[3] === "calendar" && seg[4] === "push" && m === "POST") return handleCalendarPush(req)
     if (seg[3] === "calendar" && !seg[4] && m === "POST") return upsertGoogleCalendarEvent(req)
     if (seg[3] === "calendar" && seg[4] && m === "PATCH")
@@ -284,18 +240,12 @@ export const handleApi = async (req: Request): Promise<Response | null> => {
   }
 
   if (seg[1] === "integrations" && seg[2] === "posthog") {
-    if (seg[3] === "connect" && m === "POST") return connectPosthog(req)
-    if (seg[3] === "status" && m === "GET") return posthogStatus(req)
-    if (seg[3] === "disconnect" && m === "POST") return disconnectPosthog(req)
     if (seg[3] === "sync" && m === "POST") return syncPosthogForRequest(req)
     if (seg[3] === "persons" && m === "GET") return listPosthogPersons(req)
     if (seg[3] === "webhook" && m === "POST") return handlePosthogWebhook(req)
   }
 
   if (seg[1] === "integrations" && seg[2] === "linear") {
-    if (seg[3] === "connect" && m === "POST") return connectLinear(req)
-    if (seg[3] === "status" && m === "GET") return linearStatus(req)
-    if (seg[3] === "disconnect" && m === "POST") return disconnectLinear(req)
     if (seg[3] === "webhook" && m === "POST") return handleLinearWebhook(req)
     if (seg[3] === "issues" && seg[4] && seg[5] === "close" && m === "POST")
       return closeLinearIssueForRequest(req, seg[4])
@@ -303,20 +253,8 @@ export const handleApi = async (req: Request): Promise<Response | null> => {
       return updateLinearIssueForRequest(req, seg[4])
   }
 
-  if (seg[1] === "integrations" && seg[2] === "zero") {
-    if (seg[3] === "connect" && m === "POST") return connectZero(req)
-    if (seg[3] === "status" && m === "GET") return zeroStatus(req)
-    if (seg[3] === "disconnect" && m === "POST") return disconnectZero(req)
-  }
-
   if (seg[1] === "integrations" && seg[2] === "slack") {
-    if (seg[3] === "connect" && m === "GET") return handleSlackConnect(req)
     if (seg[3] === "callback" && m === "GET") return handleSlackCallback(req)
-    if (seg[3] === "status" && m === "GET") return slackStatus(req)
-    if (seg[3] === "disconnect" && m === "POST") return disconnectSlack(req)
-    if (seg[3] === "user" && seg[4] === "connect" && m === "GET") return handleSlackUserConnect(req)
-    if (seg[3] === "user" && seg[4] === "disconnect" && m === "POST")
-      return disconnectSlackUser(req)
     if (seg[3] === "sync" && m === "POST") return syncSlackForRequest(req)
     if (seg[3] === "channels" && m === "GET") return listSlackChannels(req)
     if (seg[3] === "post" && m === "POST") return postSlackMessageForRequest(req)
@@ -327,18 +265,12 @@ export const handleApi = async (req: Request): Promise<Response | null> => {
   }
 
   if (seg[1] === "integrations" && seg[2] === "apollo") {
-    if (seg[3] === "connect" && m === "POST") return connectApollo(req)
-    if (seg[3] === "status" && m === "GET") return apolloStatus(req)
-    if (seg[3] === "disconnect" && m === "POST") return disconnectApollo(req)
     if (seg[3] === "enrich" && m === "POST") return enrichRecordForRequest(req)
     if (seg[3] === "search" && m === "POST") return searchForRequest(req)
     if (seg[3] === "import" && m === "POST") return importForRequest(req)
   }
 
   if (seg[1] === "integrations" && seg[2] === "clay") {
-    if (seg[3] === "connect" && m === "POST") return connectClay(req)
-    if (seg[3] === "status" && m === "GET") return clayStatus(req)
-    if (seg[3] === "disconnect" && m === "POST") return disconnectClay(req)
     // Push a record version into the Clay table (async round-trip; enriched data
     // returns via the callback below).
     if (seg[3] === "enrich" && m === "POST") return enrichClayForRequest(req)

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest"
-import type { AutomationAction, SlackStatus } from "../../lib/api"
+import type { AutomationAction, LinearStatus, SlackStatus } from "../../lib/api"
 import { ACTION_OPTIONS, describeAction, emptyAction } from "./automationText"
 import { readinessFor } from "./connectorReadiness"
 
@@ -77,11 +77,33 @@ describe("automation action kinds stay in sync", () => {
 })
 
 describe("connector readiness", () => {
-  const connected: SlackStatus = {
+  const slack = (over: Partial<SlackStatus>): SlackStatus => ({
     configured: true,
-    connected: true,
-    scopes: ["chat:write", "reactions:write"],
-  }
+    connected: false,
+    teamId: null,
+    teamName: null,
+    botUserId: null,
+    scopes: [],
+    lastSyncAt: null,
+    lastError: null,
+    eventsUrl: null,
+    commandsUrl: null,
+    interactivityUrl: null,
+    user: { connected: false, slackUserId: null, slackUserName: null, scopes: [] },
+    ...over,
+  })
+  const linear = (over: Partial<LinearStatus>): LinearStatus => ({
+    configured: true,
+    connected: false,
+    viewerId: null,
+    viewerName: null,
+    lastSyncAt: null,
+    lastError: null,
+    webhookUrl: null,
+    webhookConfigured: false,
+    ...over,
+  })
+  const connected = slack({ connected: true, scopes: ["chat:write", "reactions:write"] })
 
   it("says nothing about actions that need no connector", () => {
     expect(readinessFor("setField", { slack: connected })).toBeNull()
@@ -95,21 +117,21 @@ describe("connector readiness", () => {
 
   it("distinguishes an unconfigured server from a disconnected workspace", () => {
     const unconfigured = readinessFor("notifySlack", {
-      slack: { configured: false, connected: false },
+      slack: slack({ configured: false }),
     })
     expect(unconfigured?.level).toBe("unconfigured")
     // Nothing in Settings would help — only an operator with env access can fix it.
     expect(unconfigured?.linkToSettings).toBe(false)
 
     const disconnected = readinessFor("notifySlack", {
-      slack: { configured: true, connected: false },
+      slack: slack({}),
     })
     expect(disconnected?.level).toBe("disconnected")
     expect(disconnected?.linkToSettings).toBe(true)
   })
 
   it("flags a granted-scope gap only for the action that needs it", () => {
-    const noReactions: SlackStatus = { configured: true, connected: true, scopes: ["chat:write"] }
+    const noReactions = slack({ connected: true, scopes: ["chat:write"] })
     expect(readinessFor("slack.addReaction", { slack: noReactions })?.level).toBe("missing-scope")
     // Posting needs only chat:write, so it must not be dragged into the warning.
     expect(readinessFor("notifySlack", { slack: noReactions })).toBeNull()
@@ -117,11 +139,7 @@ describe("connector readiness", () => {
   })
 
   it("warns about Linear only when disconnected — it has no scopes", () => {
-    expect(
-      readinessFor("linear.closeIssue", { linear: { configured: true, connected: true } }),
-    ).toBeNull()
-    expect(
-      readinessFor("linear.closeIssue", { linear: { configured: true, connected: false } })?.level,
-    ).toBe("disconnected")
+    expect(readinessFor("linear.closeIssue", { linear: linear({ connected: true }) })).toBeNull()
+    expect(readinessFor("linear.closeIssue", { linear: linear({}) })?.level).toBe("disconnected")
   })
 })

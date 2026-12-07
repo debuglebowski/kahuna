@@ -4,10 +4,11 @@ import { auth } from "../auth"
 import { pool } from "../db"
 import { createUserDirect } from "../provision"
 import { runEngine, systemScope } from "../runtime"
-import { createRecord, updateRecord } from "../use-cases"
+import { addField, createConcept, createRecord, linkRelation, updateRecord } from "../use-cases"
 import type { ConnectionRef, Connector, ExternalRecord } from "./connector"
 import { MappingInvalid, saveMapping, setBindingEnabled } from "./mapping"
 import { provisionConcept } from "./records"
+import { resetBinding, resetPreview, runReset } from "./reset"
 import {
   browseRemote,
   includeNext,
@@ -389,6 +390,141 @@ describe("Records scope", () => {
     await runPull(t.binding.id)
     const after = await previewMapping(t.orgId, t.binding.id, input)
     expect(after.find((r) => r.label === "Acme")).toMatchObject({ linked: true, matches: null })
+  })
+})
+
+describe("Reset", () => {
+  const linkCount = async (bindingId: string) =>
+    Number(
+      (
+        await pool.query<{ n: number }>(
+          `SELECT count(*)::int AS n FROM integration_link WHERE binding_id = $1`,
+          [bindingId],
+        )
+      ).rows[0]?.n,
+    )
+  const recordCount = async (conceptId: string) =>
+    Number(
+      (
+        await pool.query<{ n: number }>(
+          `SELECT count(*)::int AS n FROM records WHERE concept_id::text = $1`,
+          [conceptId],
+        )
+      ).rows[0]?.n,
+    )
+
+  it("switches off, purges what it imported (archived too), and re-imports cleanly", async () => {
+    const t = await setup()
+    t.put("a", "Acme")
+    t.put("b", "Beta")
+    await runPull(t.binding.id)
+    await setPicks(t.orgId, t.binding.id, [{ externalId: "b", state: "exclude" }]) // archives Beta
+    expect(await resetPreview(t.orgId, t.binding.id)).toEqual({ purge: 2, keep: 0 })
+
+    await resetBinding(t.orgId, t.binding.id, t.scope.actor)
+    const off = (await bindingById(t.binding.id))!
+    expect(off).toMatchObject({ enabled: false, lastSyncAt: null })
+    expect(off.cursor).toEqual({})
+    // Until the purge finishes the binding is the reset's.
+    expect(await code(setBindingEnabled(t.orgId, t.binding.id, true))).toBe("RESETTING")
+    expect(await code(setScopeMode(t.orgId, t.binding.id, "selected"))).toBe("RESETTING")
+
+    expect(await runReset(t.binding.id, t.scope.actor)).toMatchObject({ done: true, purged: 2 })
+    expect(await recordCount(t.binding.conceptId!)).toBe(0)
+    expect(await linkCount(t.binding.id)).toBe(0)
+
+    // Config survives; enabling again imports afresh — no unique-key clash.
+    await pool.query(`UPDATE jobs SET status = 'done' WHERE payload->>'bindingId' = $1`, [
+      t.binding.id,
+    ])
+    await setBindingEnabled(t.orgId, t.binding.id, true)
+    await runPull(t.binding.id)
+    expect((await t.live()).map((r) => r.state[t.nameField])).toEqual(["Acme"])
+  })
+
+  it("in a member's concept: purges what it created, keeps what it adopted", async () => {
+    const t = await setup()
+    t.put("a", "Acme", "acme.com")
+    t.put("b", "Beta", "beta.io")
+    const mine = await provisionConcept(t.scope, {
+      name: `Mine ${randomUUID().slice(0, 6)}`,
+      titleFieldKey: "title",
+      fields: [
+        { key: "title", name: "Title", kind: "text" },
+        { key: "site", name: "Website", kind: "text" },
+      ],
+    })
+    await runEngine(
+      t.scope,
+      createRecord(mine.conceptId, {
+        [mine.fieldMap.title!]: "Our Acme",
+        [mine.fieldMap.site!]: "acme.com",
+      }),
+    )
+    await saveMapping(t.orgId, t.binding.id, {
+      conceptId: mine.conceptId,
+      fieldMap: { domain: mine.fieldMap.site! },
+      matchKey: "domain",
+    })
+    await runPull(t.binding.id)
+    expect(await recordCount(mine.conceptId)).toBe(2)
+    expect(await resetPreview(t.orgId, t.binding.id)).toEqual({ purge: 1, keep: 1 })
+
+    await resetBinding(t.orgId, t.binding.id, t.scope.actor)
+    expect(await runReset(t.binding.id, t.scope.actor)).toMatchObject({ purged: 1, kept: 1 })
+    const left = await t.records(mine.conceptId)
+    expect(left.map((r) => r.state[mine.fieldMap.title!])).toEqual(["Our Acme"])
+    expect(await linkCount(t.binding.id)).toBe(0)
+  })
+
+  it("keeps a record another record still references, and says so", async () => {
+    const t = await setup()
+    t.put("a", "Acme")
+    t.put("b", "Beta")
+    await runPull(t.binding.id)
+    const acme = (await t.named("Acme"))!
+    const deals = await runEngine(t.scope, createConcept(`Deal ${randomUUID().slice(0, 6)}`))
+    if (!deals.ok) throw new Error("createConcept failed")
+    const dealsId = (deals.data as { id: string }).id
+    const rel = await runEngine(
+      t.scope,
+      addField({
+        conceptId: dealsId,
+        name: "Company",
+        kind: "relation",
+        config: { target: t.binding.conceptId! },
+      }),
+    )
+    const deal = await runEngine(t.scope, createRecord(dealsId, {}))
+    if (!rel.ok || !deal.ok) throw new Error("setup failed")
+    const linked = await runEngine(
+      t.scope,
+      linkRelation(
+        (rel.data as { id: string }).id,
+        (deal.data as { id: string }).id,
+        acme.version_id,
+      ),
+    )
+    expect(linked.ok).toBe(true)
+
+    await resetBinding(t.orgId, t.binding.id, t.scope.actor)
+    expect(await runReset(t.binding.id, t.scope.actor)).toMatchObject({ purged: 1, kept: 1 })
+    expect((await t.records()).map((r) => r.state[t.nameField])).toEqual(["Acme"])
+    expect((await bindingById(t.binding.id))!.lastError).toMatch(/kept 1 record/)
+  })
+
+  it("refuses while local edits wait to be pushed", async () => {
+    const t = await setup()
+    t.put("a", "Acme")
+    await runPull(t.binding.id)
+    await setBindingMode(t.orgId, t.binding.id, "two_way")
+    const acme = (await t.named("Acme"))!
+    await runEngine(
+      t.scope,
+      updateRecord(acme.version_id, Number(acme.version), { [t.nameField]: "Acme 2" }),
+    )
+    expect(await code(resetBinding(t.orgId, t.binding.id, t.scope.actor))).toBe("PENDING_CHANGES")
+    expect((await bindingById(t.binding.id))!.enabled).toBe(true)
   })
 })
 

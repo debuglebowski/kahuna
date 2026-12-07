@@ -1,4 +1,4 @@
-import type { Task, TaskPriority, TaskStatus } from "@kahunalabs/contract"
+import type { Task, TaskPriority, TaskRecord, TaskStatus } from "@kahunalabs/contract"
 import { format } from "date-fns"
 import { parseDateValue } from "./dates"
 
@@ -15,6 +15,8 @@ export interface TaskGroup {
   /** "overdue" renders the alarmed header; everything else is neutral. */
   readonly tone: "overdue" | "default"
   readonly tasks: ReadonlyArray<Task>
+  /** Records of task-list concepts (always open — closed ones never reach here). */
+  readonly records: ReadonlyArray<TaskRecord>
 }
 
 /** Status-derived predicates the caller resolves (grouping never reads names). */
@@ -105,10 +107,40 @@ const groupByLookup = (
     title: o.name,
     tone: "default" as const,
     tasks: tasks.filter((t) => idOf(t) === o.id).sort(byDueAscG),
+    records: [],
   }))
   const none = tasks.filter((t) => !known.has(idOf(t) ?? "")).sort(byDueAscG)
-  return [...groups, { key: `${prefix}:none`, title: noneTitle, tone: "default", tasks: none }]
+  return [
+    ...groups,
+    { key: `${prefix}:none`, title: noneTitle, tone: "default", tasks: none, records: [] },
+  ]
 }
+
+/** Soonest due first, undated last, then by title. */
+const recordByDue = (a: TaskRecord, b: TaskRecord) =>
+  (a.dueAt ?? "9999").localeCompare(b.dueAt ?? "9999") || a.title.localeCompare(b.title)
+
+/** Records under status / priority grouping: their status/priority isn't the
+ *  task one, so they get one group per concept instead. */
+const groupRecordsByConcept = (records: ReadonlyArray<TaskRecord>): TaskGroup[] => {
+  const byConcept = new Map<string, TaskRecord[]>()
+  for (const r of records) {
+    const bucket = byConcept.get(r.conceptId)
+    if (bucket) bucket.push(r)
+    else byConcept.set(r.conceptId, [r])
+  }
+  return [...byConcept.values()]
+    .map((rs) => ({
+      key: `c:${rs[0]?.conceptId}`,
+      title: rs[0]?.conceptName ?? "",
+      tone: "default" as const,
+      tasks: [],
+      records: rs.sort(recordByDue),
+    }))
+    .sort((a, b) => a.title.localeCompare(b.title))
+}
+
+const nonEmpty = (g: TaskGroup) => g.tasks.length > 0 || g.records.length > 0
 
 /** Group tasks by the widget's configured dimension. `schedule` delegates to
  *  the Zero-style buckets above; `none` returns one flat group (key "all" —
@@ -120,23 +152,33 @@ export function groupTasksBy(
   now: Date,
   statuses: ReadonlyArray<TaskStatus>,
   priorities: ReadonlyArray<TaskPriority>,
+  records: ReadonlyArray<TaskRecord> = [],
 ): TaskGroup[] {
-  if (by === "schedule") return groupTasks(tasks, predicates, now)
+  if (by === "schedule") return groupTasks(tasks, predicates, now, records)
   if (by === "none")
-    return tasks.length === 0
+    return tasks.length + records.length === 0
       ? []
-      : [{ key: "all", title: "All", tone: "default", tasks: [...tasks].sort(byDueAscG) }]
+      : [
+          {
+            key: "all",
+            title: "All",
+            tone: "default",
+            tasks: [...tasks].sort(byDueAscG),
+            records: [...records].sort(recordByDue),
+          },
+        ]
   const groups =
     by === "status"
       ? groupByLookup(tasks, statuses, (t) => t.statusId, "s", "No status")
       : groupByLookup(tasks, priorities, (t) => t.priorityId, "p", "No priority")
-  return groups.filter((g) => g.tasks.length > 0)
+  return [...groups, ...groupRecordsByConcept(records)].filter(nonEmpty)
 }
 
 export function groupTasks(
   tasks: ReadonlyArray<Task>,
   predicates: TaskPredicates,
   now: Date,
+  records: ReadonlyArray<TaskRecord> = [],
 ): TaskGroup[] {
   const { isDone, isCancelled } = predicates
   const today = dayKey(now)
@@ -153,6 +195,29 @@ export function groupTasks(
   const done: Task[] = []
   const cancelled: Task[] = []
   const months = new Map<string, Task[]>()
+
+  // Records are open by construction (closed values filtered server-side) and
+  // have no snooze, so they only ever land in a due-date bucket.
+  const recordBuckets = new Map<string, TaskRecord[]>()
+  for (const r of records) {
+    let key = "unscheduled"
+    if (r.dueAt) {
+      const day = dayOf(r.dueAt)
+      key =
+        day < today
+          ? "overdue"
+          : day === today
+            ? "today"
+            : day === tomorrow
+              ? "tomorrow"
+              : `m:${day.slice(0, 7)}`
+      if (key.startsWith("m:") && !months.has(day.slice(0, 7))) months.set(day.slice(0, 7), [])
+    }
+    const bucket = recordBuckets.get(key)
+    if (bucket) bucket.push(r)
+    else recordBuckets.set(key, [r])
+  }
+  const recordsIn = (key: string) => (recordBuckets.get(key) ?? []).sort(recordByDue)
 
   for (const t of tasks) {
     // Closed beats snoozed (a snooze is irrelevant once the task is closed).
@@ -182,18 +247,38 @@ export function groupTasks(
       title: format(parseDateValue(`${month}-01`) ?? new Date(), "MMMM yyyy"),
       tone: "default" as const,
       tasks: ts.sort(byDueAsc),
+      records: recordsIn(`m:${month}`),
     }))
 
   const groups: TaskGroup[] = [
-    { key: "overdue", title: "Overdue", tone: "overdue", tasks: overdue.sort(byDueAsc) },
-    { key: "today", title: "Today", tone: "default", tasks: dueToday.sort(byCreatedDesc) },
-    { key: "tomorrow", title: "Tomorrow", tone: "default", tasks: dueTomorrow.sort(byCreatedDesc) },
+    {
+      key: "overdue",
+      title: "Overdue",
+      tone: "overdue",
+      tasks: overdue.sort(byDueAsc),
+      records: recordsIn("overdue"),
+    },
+    {
+      key: "today",
+      title: "Today",
+      tone: "default",
+      tasks: dueToday.sort(byCreatedDesc),
+      records: recordsIn("today"),
+    },
+    {
+      key: "tomorrow",
+      title: "Tomorrow",
+      tone: "default",
+      tasks: dueTomorrow.sort(byCreatedDesc),
+      records: recordsIn("tomorrow"),
+    },
     ...monthGroups,
     {
       key: "unscheduled",
       title: "Not scheduled",
       tone: "default",
       tasks: unscheduled.sort(byCreatedDesc),
+      records: recordsIn("unscheduled"),
     },
     {
       key: "snoozed",
@@ -201,6 +286,7 @@ export function groupTasks(
       tone: "default",
       // Soonest wake-up first.
       tasks: snoozed.sort((a, b) => (a.snoozedUntil ?? "").localeCompare(b.snoozedUntil ?? "")),
+      records: [],
     },
     {
       key: "done",
@@ -210,15 +296,17 @@ export function groupTasks(
       tasks: done.sort(
         (a, b) => +new Date(b.completedAt ?? b.updatedAt) - +new Date(a.completedAt ?? a.updatedAt),
       ),
+      records: [],
     },
     {
       key: "cancelled",
       title: "Cancelled",
       tone: "default",
       tasks: cancelled.sort((a, b) => +new Date(b.updatedAt) - +new Date(a.updatedAt)),
+      records: [],
     },
   ]
-  return groups.filter((g) => g.tasks.length > 0)
+  return groups.filter(nonEmpty)
 }
 
 /** "May 27", with the year only when it isn't the current one (Linear-style). */

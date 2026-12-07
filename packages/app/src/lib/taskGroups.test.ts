@@ -1,4 +1,4 @@
-import type { Task, TaskPriority, TaskStatus } from "@kahunalabs/contract"
+import type { Task, TaskPriority, TaskRecord, TaskStatus } from "@kahunalabs/contract"
 import { describe, expect, it } from "vitest"
 import {
   daysOverdue,
@@ -263,5 +263,50 @@ describe("openTasksFor", () => {
   it("treats an unknown status as open (a purged status must not hide a task)", () => {
     const t = task({ assignee: ME, statusId: "gone" })
     expect(openTasksFor([t], ME, () => undefined, NOW).map((x) => x.id)).toEqual([t.id])
+  })
+})
+
+describe("task-list records in the groups", () => {
+  const rec = (over: Partial<TaskRecord>): TaskRecord => ({
+    recordId: `r${++seq}`,
+    recordVersionId: `v${seq}`,
+    conceptId: "c1",
+    conceptName: "Ticket",
+    conceptIcon: null,
+    title: `rec ${seq}`,
+    status: null,
+    dueAt: null,
+    ...over,
+  })
+  const none: ReadonlyArray<never> = []
+
+  it("schedule: records land in due buckets, incl. a month only they have", () => {
+    const late = rec({ dueAt: "2026-06-01" })
+    const today = rec({ dueAt: "2026-06-11" })
+    const sept = rec({ dueAt: "2026-09-03" })
+    const undated = rec({})
+    const t = task({ dueAt: "2026-06-11T00:00:00.000Z" })
+    const groups = groupTasks([t], allOpen, NOW, [sept, undated, today, late])
+    expect(groups.map((g) => g.key)).toEqual(["overdue", "today", "m:2026-09", "unscheduled"])
+    expect(groups[1]?.tasks.map((x) => x.id)).toEqual([t.id])
+    expect(groups[1]?.records.map((r) => r.recordId)).toEqual([today.recordId])
+    expect(groups[2]?.tasks).toEqual([])
+    expect(groups[2]?.records.map((r) => r.recordId)).toEqual([sept.recordId])
+  })
+
+  it("status / priority: one group per concept after the task groups", () => {
+    const a = rec({ conceptId: "c2", conceptName: "Bug" })
+    const b = rec({ conceptId: "c1", conceptName: "Ticket", dueAt: "2026-07-01" })
+    const c = rec({ conceptId: "c1", conceptName: "Ticket" })
+    const groups = groupTasksBy([], "status", allOpen, NOW, none, none, [c, a, b])
+    expect(groups.map((g) => g.key)).toEqual(["c:c2", "c:c1"])
+    expect(groups[1]?.records.map((r) => r.recordId)).toEqual([b.recordId, c.recordId])
+  })
+
+  it("none: records join the flat group; records alone still make one", () => {
+    const r = rec({})
+    expect(groupTasksBy([], "none", allOpen, NOW, none, none, [r]).map((g) => g.key)).toEqual([
+      "all",
+    ])
   })
 })

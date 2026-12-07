@@ -34,6 +34,7 @@ import { provisionConcept } from "./records"
 
 export const PULL_JOB = "integration.pull"
 export const FETCH_JOB = "integration.fetch"
+export const RESET_JOB = "integration.reset"
 
 const DEFAULT_RECONCILE_MS = 15 * 60_000
 const DEFAULT_FULL_MS = 24 * 3_600_000
@@ -446,10 +447,16 @@ export const applyRemote = async (
     }
     await pool.query(
       `INSERT INTO integration_link
-         (binding_id, org_id, external_id, record_id, base_state, external_updated_at, seen_at)
-       VALUES ($1, $2, $3, $4, $5, $6, now())
+         (binding_id, org_id, external_id, record_id, base_state, external_updated_at, seen_at,
+        created_record)
+       VALUES ($1, $2, $3, $4, $5, $6, now(), $7)
        ON CONFLICT (binding_id, external_id) DO UPDATE SET
          record_id = EXCLUDED.record_id, base_state = EXCLUDED.base_state,
+         -- A fresh record (the old one was purged locally) is ours; an adopted
+         -- one inherits nothing — the link keeps what it knew.
+         created_record = CASE WHEN EXCLUDED.record_id = integration_link.record_id
+                               THEN integration_link.created_record OR EXCLUDED.created_record
+                               ELSE EXCLUDED.created_record END,
          external_updated_at = EXCLUDED.external_updated_at, seen_at = now(),
          remote_deleted_at = NULL, updated_at = now()`,
       [
@@ -459,6 +466,7 @@ export const applyRemote = async (
         recordId,
         JSON.stringify(base),
         ext.updatedAt ?? null,
+        outcome === "created",
       ],
     )
     return outcome
@@ -527,7 +535,7 @@ const saveCursor = (bindingId: string, cursor: PullCursor) =>
     JSON.stringify(cursor),
   ])
 
-const setBindingError = (bindingId: string, error: string | null) =>
+export const setBindingError = (bindingId: string, error: string | null) =>
   pool.query(`UPDATE integration_binding SET last_error = $2, updated_at = now() WHERE id = $1`, [
     bindingId,
     error,
@@ -773,6 +781,31 @@ export const syncConnection = async (
     bindings.push(binding)
   }
   return bindings
+}
+
+/**
+ * Membership changed (someone joined, was deactivated or came back): values a
+ * connector derives from members — "Assigned to" matched by email — may now
+ * differ for records whose remote never changed, which an incremental pull won't
+ * revisit. Queue a full pull for every live binding of the org instead of
+ * waiting for the daily one. Best-effort: never fails the membership change.
+ */
+export const resyncOrg = async (orgId: string): Promise<void> => {
+  try {
+    const r = await pool.query<BindingRow>(
+      `SELECT * FROM integration_binding
+        WHERE org_id = $1 AND enabled AND concept_id IS NOT NULL`,
+      [orgId],
+    )
+    for (const row of r.rows) {
+      const binding = toBinding(row)
+      // Mid-run pulls keep their place; the next one after it is full.
+      if (!binding.cursor?.run) await saveCursor(binding.id, {})
+      await enqueuePull(binding)
+    }
+  } catch (e) {
+    logConnectorError("sync", `resync org ${orgId}`, e)
+  }
 }
 
 /** One reconcile pass: queue a pull for every binding whose last one is stale. */

@@ -1,28 +1,25 @@
 import { createHmac, randomUUID } from "node:crypto"
 import { eq } from "drizzle-orm"
+import type { Effect } from "effect"
 import { afterEach, beforeEach, describe, expect, it } from "vitest"
 import { slackConnection, slackEvent, slackOAuthState, slackUserConnection } from "#db"
 import { auth } from "./auth"
 import { db } from "./db"
-import { updateIntegrationSettings } from "./integrationSettings"
 import { decryptToken, encryptToken } from "./integrations/crypto"
 import { createUserDirect } from "./provision"
+import { rpcAs } from "./rpc-test-client"
 import {
   addReactionForOrg,
-  disconnectSlack,
-  disconnectSlackUser,
   dmUserForOrg,
   handleInteractivity,
   handleSlackCallback,
   handleSlackEvents,
-  handleSlackUserConnect,
   handleSlashCommand,
   postForOrg,
   postMessage,
   postSlackMessageAsMeForRequest,
   setSlackFetchForTest,
   slackApiRequest,
-  slackStatus,
   verifySlackSignature,
 } from "./slack"
 
@@ -51,6 +48,17 @@ const signUpAndOrg = async () => {
   const session = await auth.api.getSession({ headers })
   if (!session?.user) throw new Error("missing session")
   return { headers, orgId: org.id, userId: session.user.id }
+}
+
+type Client = Parameters<Parameters<ReturnType<typeof rpcAs>["call"]>[0]>[0]
+/** One RPC over the wire, as the actor's sign-in. */
+const rpc = async <A>(actor: { headers: Headers }, f: (c: Client) => Effect.Effect<A, unknown>) => {
+  const api = rpcAs(actor.headers.get("cookie") ?? "")
+  try {
+    return await api.call(f)
+  } finally {
+    await api.dispose()
+  }
 }
 
 const okJson = (body: unknown) =>
@@ -461,20 +469,12 @@ describe("Slack integration", () => {
   it("status.configured reflects the presence of server OAuth + signing env", async () => {
     const actor = await signUpAndOrg()
     process.env.SLACK_SIGNING_SECRET = ""
-    const disabled = (await (
-      await slackStatus(
-        new Request("http://localhost/api/integrations/slack/status", { headers: actor.headers }),
-      )
-    ).json()) as { configured?: boolean; connected?: boolean }
+    const disabled = await rpc(actor, (c) => c.getSlackStatus({}))
     expect(disabled.configured).toBe(false)
     expect(disabled.connected).toBe(false)
 
     process.env.SLACK_SIGNING_SECRET = "signing-secret"
-    const enabled = (await (
-      await slackStatus(
-        new Request("http://localhost/api/integrations/slack/status", { headers: actor.headers }),
-      )
-    ).json()) as { configured?: boolean; connected?: boolean }
+    const enabled = await rpc(actor, (c) => c.getSlackStatus({}))
     expect(enabled.configured).toBe(true)
     expect(enabled.connected).toBe(false)
   })
@@ -490,10 +490,7 @@ describe("Slack integration", () => {
       botToken: encryptToken("xoxb-k"),
       scopes: "chat:write,commands",
     })
-    const res = await slackStatus(
-      new Request("http://localhost/api/integrations/slack/status", { headers: actor.headers }),
-    )
-    const payload = (await res.json()) as Record<string, unknown>
+    const payload = await rpc(actor, (c) => c.getSlackStatus({}))
     expect(payload.configured).toBe(true)
     expect(payload.connected).toBe(true)
     expect(payload.teamName).toBe("Workspace")
@@ -518,26 +515,17 @@ describe("Slack integration", () => {
 
   it("user connect requires the org bot to be installed first", async () => {
     const actor = await signUpAndOrg()
-    const res = await handleSlackUserConnect(
-      new Request("http://localhost/api/integrations/slack/user/connect", {
-        headers: actor.headers,
-      }),
-    )
-    expect(res.status).toBe(404)
-    const payload = (await res.json()) as { error?: string }
-    expect(payload.error).toBe("NO_SLACK_CONNECTION")
+    await expect(rpc(actor, (c) => c.startSlackUserConnect({}))).rejects.toMatchObject({
+      code: "NO_SLACK_CONNECTION",
+      status: 404,
+    })
   })
 
-  it("user connect redirects to Slack requesting user_scope and stores a kind='user' state", async () => {
+  it("user connect points at Slack requesting user_scope and stores a kind='user' state", async () => {
     const actor = await signUpAndOrg()
     await seedBot(actor.orgId, actor.userId)
-    const res = await handleSlackUserConnect(
-      new Request("http://localhost/api/integrations/slack/user/connect", {
-        headers: actor.headers,
-      }),
-    )
-    expect(res.status).toBe(302)
-    const location = new URL(res.headers.get("location") ?? "")
+    const { url } = await rpc(actor, (c) => c.startSlackUserConnect({}))
+    const location = new URL(url)
     expect(location.origin + location.pathname).toBe("https://slack.com/oauth/v2/authorize")
     // Least privilege: only the one scope a feature uses.
     expect(location.searchParams.get("user_scope")).toBe("chat:write")
@@ -555,35 +543,22 @@ describe("Slack integration", () => {
     const actor = await signUpAndOrg()
     await seedBot(actor.orgId, actor.userId)
     process.env.SLACK_USER_SCOPES = "search:read users.profile:write reminders:write"
-    const res = await handleSlackUserConnect(
-      new Request("http://localhost/api/integrations/slack/user/connect", {
-        headers: actor.headers,
-      }),
-    )
-    const location = new URL(res.headers.get("location") ?? "")
+    const { url } = await rpc(actor, (c) => c.startSlackUserConnect({}))
+    const location = new URL(url)
     expect(location.searchParams.get("user_scope")).toBe("chat:write")
   })
 
   it("refuses user connect when the org disabled every Slack capability", async () => {
     const actor = await signUpAndOrg()
     await seedBot(actor.orgId, actor.userId)
-    const headers = new Headers(actor.headers)
-    headers.set("content-type", "application/json")
-    const saved = await updateIntegrationSettings(
-      new Request("http://localhost/api/integrations/settings", {
-        method: "POST",
-        headers,
-        body: JSON.stringify({ capabilities: { slack: [] } }),
-      }),
+    const saved = await rpc(actor, (c) =>
+      c.updateIntegrationSettings({ capabilities: { slack: [] } }),
     )
-    expect(saved.status).toBe(200)
-    const res = await handleSlackUserConnect(
-      new Request("http://localhost/api/integrations/slack/user/connect", {
-        headers: actor.headers,
-      }),
-    )
-    expect(res.status).toBe(400)
-    expect(((await res.json()) as { error?: string }).error).toBe("NO_CAPABILITIES_ENABLED")
+    expect(saved.capabilities.effective.slack).toEqual([])
+    await expect(rpc(actor, (c) => c.startSlackUserConnect({}))).rejects.toMatchObject({
+      code: "NO_CAPABILITIES_ENABLED",
+      status: 400,
+    })
   })
 
   it("user callback stores the xoxp token per (org,user), validated via auth.test", async () => {
@@ -711,15 +686,10 @@ describe("Slack integration", () => {
       userToken: encryptToken("xoxp-me"),
       scopes: "chat:write,search:read",
     })
-    const res = await slackStatus(
-      new Request("http://localhost/api/integrations/slack/status", { headers: actor.headers }),
-    )
-    const payload = (await res.json()) as {
-      user?: { connected?: boolean; slackUserName?: string; scopes?: string[] }
-    }
-    expect(payload.user?.connected).toBe(true)
-    expect(payload.user?.slackUserName).toBe("me")
-    expect(payload.user?.scopes).toEqual(["chat:write", "search:read"])
+    const payload = await rpc(actor, (c) => c.getSlackStatus({}))
+    expect(payload.user.connected).toBe(true)
+    expect(payload.user.slackUserName).toBe("me")
+    expect(payload.user.scopes).toEqual(["chat:write", "search:read"])
   })
 
   it("disconnecting a user nulls its token and revokes it", async () => {
@@ -740,13 +710,7 @@ describe("Slack integration", () => {
       }
       return new Response("unexpected", { status: 500 })
     })
-    const res = await disconnectSlackUser(
-      new Request("http://localhost/api/integrations/slack/user/disconnect", {
-        method: "POST",
-        headers: actor.headers,
-      }),
-    )
-    expect(res.status).toBe(200)
+    await rpc(actor, (c) => c.disconnectSlackUser({}))
     expect(revoked).toBe(true)
     const [row] = await db
       .select()
@@ -768,13 +732,7 @@ describe("Slack integration", () => {
       userToken: encryptToken("xoxp-me"),
       scopes: "chat:write",
     })
-    const res = await disconnectSlack(
-      new Request("http://localhost/api/integrations/slack/disconnect", {
-        method: "POST",
-        headers: actor.headers,
-      }),
-    )
-    expect(res.status).toBe(200)
+    await rpc(actor, (c) => c.disconnectSlack({}))
     const [row] = await db
       .select()
       .from(slackUserConnection)

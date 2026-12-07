@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto"
 import { eq } from "drizzle-orm"
+import type { Effect } from "effect"
 import { afterEach, beforeEach, describe, expect, it } from "vitest"
 import { orgIntegrationSettings, posthogConnection, posthogWebhookEvent } from "#db"
 import { auth } from "./auth"
@@ -7,7 +8,6 @@ import { db } from "./db"
 import {
   clearIntegrationSettingsCacheForTest,
   deploymentDefaults,
-  integrationSettingsStatus,
   readIntegrationOverrides,
   readIntegrationSettings,
   updateIntegrationSettings,
@@ -16,6 +16,7 @@ import {
 import { encryptToken } from "./integrations/crypto"
 import { handlePosthogWebhook, setPosthogFetchForTest, syncPosthogForRequest } from "./posthog"
 import { createUserDirect } from "./provision"
+import { rpcAs } from "./rpc-test-client"
 
 const cookieHeader = (res: Response): string =>
   (res.headers.get("set-cookie") ?? "")
@@ -55,22 +56,34 @@ const addPlainMember = async (orgId: string) => {
   return { headers }
 }
 
-const get = (actor: { headers: Headers }) =>
-  integrationSettingsStatus(
-    new Request("http://localhost/api/integrations/settings", { headers: actor.headers }),
+type Client = Parameters<Parameters<ReturnType<typeof rpcAs>["call"]>[0]>[0]
+type Patch = Parameters<Client["updateIntegrationSettings"]>[0]
+/** One RPC over the wire, as the actor's sign-in. */
+const rpc = async <A>(actor: { headers: Headers }, f: (c: Client) => Effect.Effect<A, unknown>) => {
+  const api = rpcAs(actor.headers.get("cookie") ?? "")
+  try {
+    return await api.call(f)
+  } finally {
+    await api.dispose()
+  }
+}
+
+const get = (actor: { headers: Headers }) => rpc(actor, (c) => c.getIntegrationSettings({}))
+
+const post = (actor: { headers: Headers }, patch: Patch) =>
+  rpc(actor, (c) => c.updateIntegrationSettings(patch))
+
+/** The status a call answers with: 200, or its RpcError's / IntegrationRefused's. */
+const status = (p: Promise<unknown>) =>
+  p.then(
+    () => 200,
+    (e: { status?: number }) => e.status ?? 500,
   )
 
-const post = (actor: { headers: Headers }, body: unknown) => {
-  const headers = new Headers(actor.headers)
-  headers.set("content-type", "application/json")
-  return updateIntegrationSettings(
-    new Request("http://localhost/api/integrations/settings", {
-      method: "POST",
-      headers,
-      body: JSON.stringify(body),
-    }),
-  )
-}
+/** A body the typed client cannot even encode — straight into the function, whose
+ *  own validation is the backstop for anything that bypasses the contract. */
+const postRaw = (actor: { orgId: string; userId: string }, body: unknown) =>
+  updateIntegrationSettings(actor.orgId, actor.userId, body as Record<string, unknown>)
 
 describe("integration settings", () => {
   const oldEnv = { ...process.env }
@@ -223,11 +236,11 @@ describe("integration settings", () => {
       const owner = await signUpAndOrg()
       const member = await addPlainMember(owner.orgId)
 
-      const asOwner = (await (await get(owner)).json()) as { canEdit: boolean; effective: unknown }
+      const asOwner = await get(owner)
       expect(asOwner.canEdit).toBe(true)
       expect(asOwner.effective).toEqual(deploymentDefaults())
 
-      const asMember = (await (await get(member)).json()) as { canEdit: boolean }
+      const asMember = await get(member)
       expect(asMember.canEdit).toBe(false)
     })
 
@@ -235,27 +248,62 @@ describe("integration settings", () => {
       const owner = await signUpAndOrg()
       const member = await addPlainMember(owner.orgId)
 
-      const denied = await post(member, { posthogSyncEnabled: false })
-      expect(denied.status).toBe(403)
+      await expect(post(member, { posthogSyncEnabled: false })).rejects.toMatchObject({
+        code: "FORBIDDEN",
+        status: 403,
+      })
       // The member's attempt wrote nothing.
       expect((await readIntegrationSettings(owner.orgId)).posthogSyncEnabled).toBe(true)
 
-      expect((await post(owner, { posthogSyncEnabled: false })).status).toBe(200)
+      const saved = await post(owner, { posthogSyncEnabled: false })
+      // The answer is the new state, as the admin sees it.
+      expect(saved.canEdit).toBe(true)
+      expect(saved.effective.posthogSyncEnabled).toBe(false)
+      expect(saved.overrides.posthogSyncEnabled).toBe(false)
       expect((await readIntegrationSettings(owner.orgId)).posthogSyncEnabled).toBe(false)
     })
 
     it("rejects wrong types, out-of-range numbers, and empty patches", async () => {
       const owner = await signUpAndOrg()
 
-      expect((await post(owner, { posthogSyncEnabled: "no" })).status).toBe(400)
-      expect((await post(owner, { apolloEnrichCacheTtlDays: 0 })).status).toBe(400)
-      expect((await post(owner, { apolloEnrichCacheTtlDays: 1.5 })).status).toBe(400)
-      expect((await post(owner, { analyticsCacheTtlMs: -1 })).status).toBe(400)
-      expect((await post(owner, {})).status).toBe(400)
-      expect((await post(owner, { somethingElse: true })).status).toBe(400)
+      // Over the wire: shapes the contract allows, values the server refuses. The
+      // offending key comes back as the message.
+      await expect(post(owner, { apolloEnrichCacheTtlDays: 0 })).rejects.toMatchObject({
+        code: "INVALID_VALUE",
+        message: "apolloEnrichCacheTtlDays",
+        status: 400,
+      })
+      await expect(post(owner, { apolloEnrichCacheTtlDays: 1.5 })).rejects.toMatchObject({
+        code: "INVALID_VALUE",
+        message: "apolloEnrichCacheTtlDays",
+        status: 400,
+      })
+      await expect(post(owner, { analyticsCacheTtlMs: -1 })).rejects.toMatchObject({
+        code: "INVALID_VALUE",
+        message: "analyticsCacheTtlMs",
+        status: 400,
+      })
+      await expect(post(owner, {})).rejects.toMatchObject({ code: "MISSING_FIELDS", status: 400 })
+
+      // Shapes the typed client cannot send: the function still refuses them.
+      await expect(postRaw(owner, { posthogSyncEnabled: "no" })).rejects.toMatchObject({
+        code: "INVALID_FIELD",
+        message: "posthogSyncEnabled",
+        status: 400,
+      })
+      await expect(postRaw(owner, { somethingElse: true })).rejects.toMatchObject({
+        code: "MISSING_FIELDS",
+        status: 400,
+      })
+      // None of the refusals wrote anything.
+      expect(await readIntegrationOverrides(owner.orgId)).toMatchObject({
+        posthogSyncEnabled: null,
+        apolloEnrichCacheTtlDays: null,
+        analyticsCacheTtlMs: null,
+      })
 
       // analyticsCacheTtlMs = 0 is valid ("don't cache"), unlike the Apollo TTL.
-      expect((await post(owner, { analyticsCacheTtlMs: 0 })).status).toBe(200)
+      expect(await status(post(owner, { analyticsCacheTtlMs: 0 }))).toBe(200)
     })
 
     it("a patch touches only the keys it names, and both toggles land", async () => {
@@ -362,13 +410,7 @@ describe("capability settings", () => {
 
   it("reports the catalog with least-privilege defaults and nothing overridden", async () => {
     const actor = await signUpAndOrg()
-    const body = (await (await get(actor)).json()) as {
-      capabilities: {
-        catalog: Record<string, { id: string; sensitive: boolean; defaultEnabled: boolean }[]>
-        effective: Record<string, string[]>
-        overrides: Record<string, string[]>
-      }
-    }
+    const body = await get(actor)
     expect(body.capabilities.effective.google).toEqual(["calendar"])
     expect(body.capabilities.effective.slack).toEqual(["chat.write"])
     expect(body.capabilities.overrides).toEqual({})
@@ -379,11 +421,9 @@ describe("capability settings", () => {
 
   it("merges selections per integration", async () => {
     const actor = await signUpAndOrg()
-    expect((await post(actor, { capabilities: { google: ["calendar"] } })).status).toBe(200)
-    expect((await post(actor, { capabilities: { slack: [] } })).status).toBe(200)
-    const body = (await (await get(actor)).json()) as {
-      capabilities: { effective: Record<string, string[]> }
-    }
+    expect(await status(post(actor, { capabilities: { google: ["calendar"] } }))).toBe(200)
+    expect(await status(post(actor, { capabilities: { slack: [] } }))).toBe(200)
+    const body = await get(actor)
     expect(body.capabilities.effective.google).toEqual(["calendar"])
     expect(body.capabilities.effective.slack).toEqual([])
   })
@@ -391,12 +431,12 @@ describe("capability settings", () => {
   it("refuses to enable a Gmail capability — Gmail is disabled", async () => {
     const actor = await signUpAndOrg()
     for (const id of ["gmail.metadata", "gmail.read", "gmail.send"]) {
-      const res = await post(actor, { capabilities: { google: ["calendar", id] } })
-      expect(res.status, id).toBe(400)
+      await expect(
+        post(actor, { capabilities: { google: ["calendar", id] } }),
+        id,
+      ).rejects.toMatchObject({ code: "INVALID_FIELD", status: 400 })
     }
-    const body = (await (await get(actor)).json()) as {
-      capabilities: { effective: Record<string, string[]>; overrides: Record<string, string[]> }
-    }
+    const body = await get(actor)
     expect(body.capabilities.effective.google).toEqual(["calendar"])
     expect(body.capabilities.overrides).toEqual({})
   })
@@ -407,14 +447,17 @@ describe("capability settings", () => {
       orgId: actor.orgId,
       enabledCapabilities: { google: ["calendar", "gmail.metadata", "gmail.read", "gmail.send"] },
     })
-    const body = (await (await get(actor)).json()) as {
-      capabilities: { effective: Record<string, string[]> }
-    }
+    const body = await get(actor)
     expect(body.capabilities.effective.google).toEqual(["calendar"])
   })
 
   it("rejects unknown integrations, unknown ids and malformed values", async () => {
     const actor = await signUpAndOrg()
+    // An unknown id fits the contract, so the server is what refuses it.
+    await expect(
+      post(actor, { capabilities: { google: ["gmail.everything"] } }),
+    ).rejects.toMatchObject({ code: "INVALID_FIELD", status: 400 })
+    // The rest cannot be encoded by the typed client; the function refuses them too.
     for (const capabilities of [
       { nope: ["x"] },
       { google: ["gmail.everything"] },
@@ -422,19 +465,21 @@ describe("capability settings", () => {
       { google: [1] },
       ["google"],
     ]) {
-      const res = await post(actor, { capabilities })
-      expect(res.status, JSON.stringify(capabilities)).toBe(400)
+      await expect(
+        postRaw(actor, { capabilities }),
+        JSON.stringify(capabilities),
+      ).rejects.toMatchObject({ code: "INVALID_FIELD", status: 400 })
     }
   })
 
   it("is admin-only", async () => {
     const owner = await signUpAndOrg()
     const member = await addPlainMember(owner.orgId)
-    const res = await post(member, { capabilities: { google: [] } })
-    expect(res.status).toBe(403)
-    const body = (await (await get(owner)).json()) as {
-      capabilities: { effective: Record<string, string[]> }
-    }
+    await expect(post(member, { capabilities: { google: [] } })).rejects.toMatchObject({
+      code: "FORBIDDEN",
+      status: 403,
+    })
+    const body = await get(owner)
     expect(body.capabilities.effective.google).toEqual(["calendar"])
   })
 })

@@ -34,5 +34,7 @@ export function Tasks() {
       // storage unavailable — the choice just won't persist
     }
   }
-  return <TaskDirectory fill title="Tasks" display={display} onDisplayChange={change} />
+  return (
+    <TaskDirectory fill includeRecords title="Tasks" display={display} onDisplayChange={change} />
+  )
 }

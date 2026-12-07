@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from "node:crypto"
+import type { PosthogStatus } from "@kahunalabs/contract"
 import { and, eq } from "drizzle-orm"
 import { posthogAuditLog, posthogConnection, posthogPersonMetric, posthogWebhookEvent } from "#db"
 import { db, pool } from "./db"
@@ -7,6 +8,7 @@ import { type AuditEntry, writeAuditLog } from "./integrations/audit"
 import { decryptToken, encryptToken, webhookTokenFrom } from "./integrations/crypto"
 import { connectorFailure, publicConnectorError } from "./integrations/errors"
 import { sleepBeforeRetry } from "./integrations/http"
+import { IntegrationRefused } from "./integrations/refused"
 import { connectionForOrgIn } from "./integrations/rows"
 import { guardedFetch } from "./integrations/url-guard"
 import { webhookRejected } from "./securityLog"
@@ -150,40 +152,43 @@ async function resolveProject(
   return { id: String(first.id), name: first.name ?? null }
 }
 
-export async function connectPosthog(req: Request) {
-  // Admin-only: the key is org-wide, so connecting points EVERY member's
-  // analytics widgets at whichever project this key belongs to.
-  const org = await resolveAdmin(req)
-  if (!org.ok) return json({ error: org.code }, org.status)
-  const body = (await req.json().catch(() => null)) as {
-    apiKey?: string
-    host?: string
-    region?: string
-    projectId?: string
-  } | null
-  const apiKey = body?.apiKey?.trim()
-  if (!apiKey) return json({ error: "API_KEY_REQUIRED" }, 400)
-  const region = body?.region === "eu" ? "eu" : body?.region === "custom" ? "custom" : "us"
-  const host = resolveHost(region === "custom" ? "custom" : region, body?.host)
-  if (!host) return json({ error: "INVALID_HOST" }, 400)
+/** Connect the org's PostHog. The caller is an admin (the RPC gate): the key is
+ *  org-wide, so it points EVERY member's analytics widgets at its project. */
+export async function connectPosthog(
+  orgId: string,
+  actor: string,
+  input: {
+    readonly apiKey: string
+    readonly region: "us" | "eu" | "custom"
+    readonly host?: string | null
+    readonly projectId?: string | null
+  },
+): Promise<PosthogStatus> {
+  const apiKey = input.apiKey.trim()
+  if (!apiKey) throw new IntegrationRefused("API_KEY_REQUIRED", 400)
+  const region = input.region
+  const host = resolveHost(region, input.host ?? undefined)
+  if (!host) throw new IntegrationRefused("INVALID_HOST", 400)
 
   let project: { id: string; name: string | null }
   try {
-    project = await resolveProject({ host, apiKey }, body?.projectId?.trim() || undefined)
+    project = await resolveProject({ host, apiKey }, input.projectId?.trim() || undefined)
   } catch (error) {
-    const code = (error as Error & { code?: string; status?: number }).code
-    if (code === "NO_PROJECTS" || code === "PROJECT_NOT_FOUND") return json({ error: code }, 400)
-    // Bad key / unreachable host → surface as an auth failure, not a 500.
-    return json(
-      { error: "INVALID_API_KEY", detail: connectorFailure("posthog", "connect", error) },
+    const code = (error as Error & { code?: string }).code
+    if (code === "NO_PROJECTS" || code === "PROJECT_NOT_FOUND")
+      throw new IntegrationRefused(code, 400)
+    // Bad key / unreachable host → an auth failure, not a 500.
+    throw new IntegrationRefused(
+      "INVALID_API_KEY",
       400,
+      connectorFailure("posthog", "connect", error),
     )
   }
 
-  const existing = await connectionForOrg(org.orgId)
+  const existing = await connectionForOrg(orgId)
   const values = {
-    orgId: org.orgId,
-    userId: org.actor,
+    orgId,
+    userId: actor,
     host,
     region,
     projectId: project.id,
@@ -201,19 +206,19 @@ export async function connectPosthog(req: Request) {
         .where(eq(posthogConnection.id, existing.id))
         .returning()
     : await db.insert(posthogConnection).values(values).returning()
-  if (!connection) return json({ error: "CONNECTION_WRITE_FAILED" }, 500)
+  if (!connection) throw new IntegrationRefused("CONNECTION_WRITE_FAILED", 500)
   await audit({
-    orgId: org.orgId,
-    userId: org.actor,
+    orgId,
+    userId: actor,
     connectionId: connection.id,
     action: "connect",
     detail: { projectId: project.id, region },
   })
-  if ((await readIntegrationSettings(org.orgId)).posthogSyncEnabled) {
+  if ((await readIntegrationSettings(orgId)).posthogSyncEnabled) {
     await syncPosthogConnection(connection.id).catch((error) =>
       audit({
-        orgId: org.orgId,
-        userId: org.actor,
+        orgId,
+        userId: actor,
         connectionId: connection.id,
         action: "sync.initial",
         status: "error",
@@ -221,25 +226,18 @@ export async function connectPosthog(req: Request) {
       }),
     )
   }
-  return statusPayload(req)
+  return posthogStatus(orgId, true)
 }
 
-export async function disconnectPosthog(req: Request) {
-  const org = await resolveAdmin(req)
-  if (!org.ok) return json({ error: org.code }, org.status)
-  const connection = await connectionForOrg(org.orgId)
-  if (!connection) return json({ ok: true })
+/** Admin (the RPC gate). */
+export async function disconnectPosthog(orgId: string, actor: string): Promise<void> {
+  const connection = await connectionForOrg(orgId)
+  if (!connection) return
   await db
     .update(posthogConnection)
     .set({ status: "disconnected", apiKey: null, disconnectedAt: new Date() })
     .where(eq(posthogConnection.id, connection.id))
-  await audit({
-    orgId: org.orgId,
-    userId: org.actor,
-    connectionId: connection.id,
-    action: "disconnect",
-  })
-  return json({ ok: true })
+  await audit({ orgId, userId: actor, connectionId: connection.id, action: "disconnect" })
 }
 
 /**
@@ -261,33 +259,44 @@ const webhookUrlFor = (token: string | null | undefined): string | null => {
   return base ? `${base.replace(/\/+$/, "")}${path}` : path
 }
 
-async function statusPayload(req: Request) {
-  const org = await resolveOrg(req)
-  if (!org.ok) return json({ error: org.code }, org.status)
-  const connection = await connectionForOrg(org.orgId)
+const WEBHOOK_TOKEN_HEADER = "x-km-webhook-token"
+
+/** `admin` reveals the webhook token (it authenticates the receiver). */
+export async function posthogStatus(orgId: string, admin: boolean): Promise<PosthogStatus> {
+  const connection = await connectionForOrg(orgId)
   // PostHog auth is a per-org key (no server-side OAuth creds), so it is never
   // "disabled" the way Google is — `configured` is always true.
-  if (connection?.status !== "connected") {
-    return json({ configured: true, connected: false })
-  }
-  return json({
+  if (connection?.status !== "connected")
+    return {
+      configured: true,
+      connected: false,
+      host: null,
+      region: null,
+      projectId: null,
+      projectName: null,
+      lastSyncAt: null,
+      lastError: null,
+      webhookUrl: null,
+      webhookTokenHeader: WEBHOOK_TOKEN_HEADER,
+      webhookToken: null,
+    }
+  const region = connection.region
+  return {
     configured: true,
     connected: true,
     host: connection.host,
-    region: connection.region,
+    region: region === "eu" || region === "custom" ? region : "us",
     projectId: connection.projectId,
     projectName: connection.projectName,
-    lastSyncAt: connection.lastSyncAt,
+    lastSyncAt: connection.lastSyncAt?.toISOString() ?? null,
     lastError: connection.lastError,
     webhookUrl: webhookUrlFor(connection.webhookToken),
     // The token authenticates the receiver, so it is admin-only and travels as a
     // header rather than in the URL (see `webhookUrlFor`).
-    webhookTokenHeader: "x-km-webhook-token",
-    webhookToken: (await resolveAdmin(req)).ok ? connection.webhookToken : null,
-  })
+    webhookTokenHeader: WEBHOOK_TOKEN_HEADER,
+    webhookToken: admin ? connection.webhookToken : null,
+  }
 }
-
-export const posthogStatus = (req: Request) => statusPayload(req)
 
 export async function syncPosthogForRequest(req: Request) {
   const org = await resolveOrg(req)

@@ -160,6 +160,13 @@ const trustedOrigins = isProd
   ? envOrigins
   : [...envOrigins, "http://localhost:*", "http://127.0.0.1:*"]
 
+/** A new member may be the assignee of synced records: re-sync the org's
+ *  integrations (dynamic import — the sync engine sits far above auth). */
+const resyncIntegrations = async (orgId: string) => {
+  const { resyncOrg } = await import("./integrations/sync")
+  await resyncOrg(orgId)
+}
+
 export const auth = betterAuth({
   database: withSsoSecretEncryption(drizzleAdapter(db, { provider: "pg", schema })),
   // Sign-IN only. Self-serve sign-up is closed because this deploys internally:
@@ -370,12 +377,14 @@ export const auth = betterAuth({
         // Never throws (see `syncMembershipRole`) — a failure must not abort a join.
         afterAddMember: async ({ member, user, organization }) => {
           await syncMembershipRole(organization.id, user.id, member.role)
+          await resyncIntegrations(organization.id)
         },
         afterUpdateMemberRole: async ({ member, user, organization }) => {
           await syncMembershipRole(organization.id, user.id, member.role)
         },
         afterAcceptInvitation: async ({ member, user, organization }) => {
           await syncMembershipRole(organization.id, user.id, member.role)
+          await resyncIntegrations(organization.id)
         },
         // Purge the org's engine data BEFORE it is deleted. Throwing here aborts
         // the deletion (BetterAuth awaits this and only deletes on success), so

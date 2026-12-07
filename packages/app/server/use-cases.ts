@@ -65,6 +65,7 @@ import {
   type Task,
   type TaskPriority,
   TaskPriorityService,
+  type TaskSource,
   type TaskStatus,
   type TaskStatusCategory,
   TaskStatusService,
@@ -630,6 +631,11 @@ export const setConceptRecordView = (
   id: string,
   recordView: RecordViewLayout | null,
 ): UC<unknown> => Effect.flatMap(ConceptService, (c) => c.setRecordView(id, recordView))
+
+/** Show (or stop showing) a concept's records in the task list. Allowed on a
+ *  managed concept: it shapes the task list, not the integration's schema/data. */
+export const setConceptTaskSource = (id: string, taskSource: TaskSource | null): UC<unknown> =>
+  Effect.flatMap(ConceptService, (c) => c.setTaskSource(id, taskSource))
 
 /** Designate (or clear) a concept's title field. Rejected for a managed concept —
  *  the integration owns its title (set at provision time). */
@@ -1656,6 +1662,64 @@ export const resolveTaskSubjects = (subjectIds: ReadonlyArray<string>): UC<unkno
     // Dedupe + cap: the page sends each task's subject once; 1000 bounds a
     // pathological caller (listTasks itself defaults to 500 rows).
     return yield* Effect.forEach([...new Set(subjectIds)].slice(0, 1000), resolveOne)
+  })
+
+/** Cap across every task-list concept (the page shows one person's open work). */
+const TASK_RECORDS_LIMIT = 500
+
+/**
+ * Records shown in the caller's task list: for every concept with an enabled
+ * `taskSource` that the caller can read, the live records assigned to them whose
+ * status isn't a done value. Each concept's read goes through `findRecords`, so
+ * record-level access and versioned head-only rows are the ordinary list read's.
+ * A concept whose fields went missing is skipped, not an error for the page.
+ */
+export const listTaskRecords = (): UC<unknown> =>
+  Effect.gen(function* () {
+    yield* assertAllowed("view", { type: "task" })
+    const { actor } = yield* OrgContext
+    const concepts = (yield* (yield* ConceptService).list()).filter((c) => c.taskSource?.enabled)
+    const query = yield* QueryService
+    const fieldsSvc = yield* FieldService
+    const out: Array<{
+      recordId: string
+      recordVersionId: string
+      conceptId: string
+      conceptName: string
+      conceptIcon: string | null
+      title: string
+      status: string | null
+      dueAt: string | null
+    }> = []
+    for (const concept of concepts) {
+      const source = concept.taskSource
+      if (!source || out.length >= TASK_RECORDS_LIMIT) continue
+      const rows = yield* query
+        .findRecords({
+          conceptId: concept.id,
+          where: { [source.assigneeFieldId]: actor },
+          ...(source.statusFieldId
+            ? { excluding: { fieldId: source.statusFieldId, values: source.closedValues } }
+            : {}),
+          limit: TASK_RECORDS_LIMIT - out.length,
+        })
+        .pipe(Effect.catch(() => Effect.succeed([] as ReadonlyArray<RecordVersion>)))
+      if (rows.length === 0) continue
+      const titleId = titleFieldIdOf(concept.titleFieldId, yield* fieldsSvc.listFields(concept.id))
+      const text = (v: unknown) => (v === null || v === undefined || v === "" ? null : String(v))
+      for (const row of rows)
+        out.push({
+          recordId: row.recordId,
+          recordVersionId: row.id,
+          conceptId: concept.id,
+          conceptName: concept.name,
+          conceptIcon: concept.icon,
+          title: (titleId && text(row.state[titleId])) || "(untitled)",
+          status: source.statusFieldId ? text(row.state[source.statusFieldId]) : null,
+          dueAt: source.dueFieldId ? text(row.state[source.dueFieldId]) : null,
+        })
+    }
+    return out
   })
 
 /**

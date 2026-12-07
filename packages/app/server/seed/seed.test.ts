@@ -27,7 +27,6 @@ describe("kahuna seed", () => {
       "CompanyNote",
       "Policy",
       "Runbook",
-      "Task",
     ])
   })
 

@@ -1,11 +1,10 @@
 import { randomUUID } from "node:crypto"
 import { eq } from "drizzle-orm"
+import type { Effect } from "effect"
 import { afterEach, beforeEach, describe, expect, it } from "vitest"
 import { apolloConnection } from "#db"
 import {
   apolloRequest,
-  apolloStatus,
-  connectApollo,
   enrichRecordForRequest,
   importForRequest,
   searchForRequest,
@@ -15,6 +14,7 @@ import { auth } from "./auth"
 import { db } from "./db"
 import { decryptToken, encryptToken } from "./integrations/crypto"
 import { createUserDirect } from "./provision"
+import { rpcAs } from "./rpc-test-client"
 import { runEngineOrThrow, systemScope } from "./runtime"
 import { addField, createConcept, createRecord, getRecord, listFields } from "./use-cases"
 
@@ -56,6 +56,17 @@ const post = (path: string, actor: { headers: Headers }, body: unknown) => {
     headers,
     body: JSON.stringify(body),
   })
+}
+
+type Client = Parameters<Parameters<ReturnType<typeof rpcAs>["call"]>[0]>[0]
+/** One RPC over the wire, as the actor's sign-in. */
+const rpc = async <A>(actor: { headers: Headers }, f: (c: Client) => Effect.Effect<A, unknown>) => {
+  const api = rpcAs(actor.headers.get("cookie") ?? "")
+  try {
+    return await api.call(f)
+  } finally {
+    await api.dispose()
+  }
 }
 
 type FieldRow = { id: string; name: string }
@@ -141,9 +152,7 @@ describe("Apollo integration", () => {
       return new Response("unexpected", { status: 500 })
     })
 
-    const res = await connectApollo(post("connect", actor, { apiKey: "apk_live" }))
-    expect(res.status).toBe(200)
-    const payload = (await res.json()) as Record<string, unknown>
+    const payload = await rpc(actor, (c) => c.connectApollo({ apiKey: "apk_live" }))
     expect(payload.connected).toBe(true)
     expect(Array.isArray(payload.enrichmentFields)).toBe(true)
     expect(seen.some((u) => u.endsWith("/auth/health"))).toBe(true)
@@ -162,22 +171,21 @@ describe("Apollo integration", () => {
   it("rejects a bad key with a 400", async () => {
     const actor = await signUpAndOrg()
     setApolloFetchForTest(async () => new Response("unauthorized", { status: 401 }))
-    const res = await connectApollo(post("connect", actor, { apiKey: "apk_bad" }))
-    expect(res.status).toBe(400)
-    const payload = (await res.json()) as { error?: string }
-    expect(payload.error).toBe("INVALID_API_KEY")
+    await expect(rpc(actor, (c) => c.connectApollo({ apiKey: "apk_bad" }))).rejects.toMatchObject({
+      code: "INVALID_API_KEY",
+      status: 400,
+    })
   })
 
   it("status reports the connected shape with the enrichment catalog", async () => {
     const actor = await signUpAndOrg()
     await seedConnection(actor.orgId, actor.userId)
-    const res = await apolloStatus(
-      new Request("http://localhost/api/integrations/apollo/status", { headers: actor.headers }),
-    )
-    const payload = (await res.json()) as Record<string, unknown>
+    const payload = await rpc(actor, (c) => c.getApolloStatus({}))
     expect(payload.configured).toBe(true)
     expect(payload.connected).toBe(true)
-    expect((payload.enrichmentFields as unknown[]).length).toBeGreaterThan(0)
+    expect(payload.lastValidatedAt).toBeNull() // seeded without a validation stamp
+    expect(payload.lastError).toBeNull()
+    expect(payload.enrichmentFields.length).toBeGreaterThan(0)
   })
 
   it("enriches empty fields via the field-id mapping, leaving populated ones intact", async () => {

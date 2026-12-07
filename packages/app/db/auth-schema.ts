@@ -1250,6 +1250,9 @@ export const integrationLink = pgTable(
     // Last full (snapshot) pull that saw this object — unseen after a complete
     // snapshot means deleted upstream.
     seenAt: timestamp("seen_at", { withTimezone: true }).defaultNow().notNull(),
+    // The sync CREATED this record (vs adopting one that already existed): a reset
+    // purges what it created and leaves adopted records in place, just unlinked.
+    createdRecord: boolean("created_record").notNull().default(false),
     createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
     updatedAt: timestamp("updated_at", { withTimezone: true })
       .defaultNow()

@@ -233,6 +233,19 @@ export const RecordViewLayout = Schema.Struct({
 })
 export type RecordViewLayout = typeof RecordViewLayout.Type
 
+/** A concept's records shown in the task list: a record assigned (via a `user`
+ *  field) to a member appears in that member's task list until its status reaches
+ *  one of `closedValues`. Every id is a field id of the same concept. */
+export const TaskSource = Schema.Struct({
+  /** Off is explicit: it keeps an integration from re-applying its default. */
+  enabled: Schema.Boolean,
+  assigneeFieldId: Schema.String,
+  statusFieldId: Schema.NullOr(Schema.String),
+  closedValues: Schema.Array(Schema.String),
+  dueFieldId: Schema.NullOr(Schema.String),
+})
+export type TaskSource = typeof TaskSource.Type
+
 export const Concept = Schema.Struct({
   id: Schema.String,
   slug: Schema.String,
@@ -273,6 +286,9 @@ export const Concept = Schema.Struct({
    *  any scalar field. Null = unconfigured (fallback to first text field).
    *  Integration-set + UI-locked on a managed concept. */
   titleFieldId: Schema.NullOr(Schema.String),
+  /** Opt-in "show in the task list"; null = never configured. Set via
+   *  `setConceptTaskSource` (allowed on managed concepts too). */
+  taskSource: Schema.NullOr(TaskSource),
   /** Archive marker: non-null = archived (hidden from the live list, restorable). */
   archivedAt: Schema.NullOr(Schema.DateFromString),
   /** Total records (live + archived) — present only on a `withCounts` list. */
@@ -1393,6 +1409,404 @@ export const TaskSubjectRef = Schema.Struct({
 })
 export type TaskSubjectRef = typeof TaskSubjectRef.Type
 
+/** A record of a concept shown in the task list (see `TaskSource`): open, and
+ *  assigned to the caller. Read-only here — it opens as its record. */
+export const TaskRecord = Schema.Struct({
+  recordId: Schema.String,
+  /** Routable head version. */
+  recordVersionId: Schema.String,
+  conceptId: Schema.String,
+  conceptName: Schema.String,
+  conceptIcon: Schema.NullOr(Schema.String),
+  title: Schema.String,
+  /** The status field's value, or null. */
+  status: Schema.NullOr(Schema.String),
+  /** The due field's value (ISO date), or null. */
+  dueAt: Schema.NullOr(Schema.String),
+})
+export type TaskRecord = typeof TaskRecord.Type
+
+// ── integrations: synced objects ─────────────────────────────────────────────────
+// One "synced object" = one binding: a connection's remote object type (Zero
+// companies, Linear issues, a member's calendar events) syncing into a concept.
+
+export const SyncMode = Schema.Literals(["one_way", "two_way"])
+export type SyncMode = typeof SyncMode.Type
+export const SyncScopeMode = Schema.Literals(["all", "selected"])
+export type SyncScopeMode = typeof SyncScopeMode.Type
+
+export const SyncBinding = Schema.Struct({
+  id: Schema.String,
+  connector: Schema.String,
+  connectorLabel: Schema.String,
+  objectType: Schema.String,
+  conceptId: Schema.NullOr(Schema.String),
+  conceptName: Schema.NullOr(Schema.String),
+  mode: SyncMode,
+  canTwoWay: Schema.Boolean,
+  /** Off until someone enables it — nothing is imported before. */
+  enabled: Schema.Boolean,
+  /** A reset is still deleting what this object imported. */
+  resetting: Schema.Boolean,
+  /** The caller's own connection (each member's Google calendar is theirs). */
+  mine: Schema.Boolean,
+  ownerName: Schema.NullOr(Schema.String),
+  lastSyncAt: Schema.NullOr(Schema.String),
+  lastFullSyncAt: Schema.NullOr(Schema.String),
+  lastError: Schema.NullOr(Schema.String),
+  pendingRecords: Schema.Number,
+  openConflicts: Schema.Number,
+})
+export type SyncBinding = typeof SyncBinding.Type
+
+/** Where a synced object lands, and what it could land in. */
+export const SyncMapping = Schema.Struct({
+  bindingId: Schema.String,
+  connectorLabel: Schema.String,
+  objectType: Schema.String,
+  defaultConceptName: Schema.String,
+  /** null = the connector's own concept. */
+  conceptId: Schema.NullOr(Schema.String),
+  /** Target field id → source property key. */
+  fieldMap: Schema.Record(Schema.String, Schema.String),
+  matchKey: Schema.NullOr(Schema.String),
+  /** false until someone chose where this object is imported. */
+  configured: Schema.Boolean,
+  enabled: Schema.Boolean,
+  source: Schema.Array(
+    Schema.Struct({
+      key: Schema.String,
+      name: Schema.String,
+      kind: Schema.String,
+      options: Schema.NullOr(Schema.Array(Schema.String)),
+      writable: Schema.Boolean,
+    }),
+  ),
+  concepts: Schema.Array(
+    Schema.Struct({
+      id: Schema.String,
+      name: Schema.String,
+      fields: Schema.Array(
+        Schema.Struct({
+          id: Schema.String,
+          name: Schema.String,
+          kind: Schema.String,
+          /** Source keys this field may receive. */
+          accepts: Schema.Array(Schema.String),
+          required: Schema.Boolean,
+        }),
+      ),
+    }),
+  ),
+})
+export type SyncMapping = typeof SyncMapping.Type
+
+export const SyncMappingInput = {
+  /** null = the connector's own concept. */
+  conceptId: Schema.NullOr(Schema.String),
+  /** Target field id → source property key. */
+  fieldMap: Schema.Record(Schema.String, Schema.String),
+  /** A property whose value links existing records instead of duplicating them. */
+  matchKey: Schema.NullOr(Schema.String),
+}
+
+export const SyncPreviewRow = Schema.Struct({
+  externalId: Schema.String,
+  label: Schema.String,
+  values: Schema.Array(Schema.Struct({ field: Schema.String, value: Opaque })),
+  linked: Schema.Boolean,
+  /** The existing record the match key would link it to. */
+  matches: Schema.NullOr(Schema.String),
+})
+export type SyncPreviewRow = typeof SyncPreviewRow.Type
+
+/** Which remote objects a synced object brings in. */
+export const SyncScope = Schema.Struct({
+  mode: SyncScopeMode,
+  canBrowse: Schema.Boolean,
+  imported: Schema.Number,
+  picks: Schema.Array(
+    Schema.Struct({
+      externalId: Schema.String,
+      label: Schema.String,
+      included: Schema.Boolean,
+      linked: Schema.Boolean,
+    }),
+  ),
+})
+export type SyncScope = typeof SyncScope.Type
+
+export const SyncRemoteItem = Schema.Struct({
+  externalId: Schema.String,
+  label: Schema.String,
+  detail: Schema.NullOr(Schema.String),
+  updatedAt: Schema.NullOr(Schema.String),
+  linked: Schema.Boolean,
+  /** true included, false excluded, null no pick. */
+  pick: Schema.NullOr(Schema.Boolean),
+})
+export type SyncRemoteItem = typeof SyncRemoteItem.Type
+
+export const SyncPickChange = Schema.Struct({
+  externalId: Schema.String,
+  label: Schema.optional(Schema.NullOr(Schema.String)),
+  /** include = pick it; exclude = never sync it; clear = follow the scope. */
+  state: Schema.Literals(["include", "exclude", "clear"]),
+})
+export type SyncPickChange = typeof SyncPickChange.Type
+
+/** A field both sides changed (or an edit to an object deleted upstream). */
+export const SyncConflict = Schema.Struct({
+  id: Schema.String,
+  recordId: Schema.String,
+  kind: Schema.Literals(["field", "deleted"]),
+  fieldId: Schema.NullOr(Schema.String),
+  localValue: Opaque,
+  remoteValue: Opaque,
+  baseValue: Opaque,
+  createdAt: Schema.String,
+  connector: Schema.String,
+  conceptId: Schema.NullOr(Schema.String),
+  conceptName: Schema.NullOr(Schema.String),
+  fieldName: Schema.NullOr(Schema.String),
+  recordTitle: Schema.NullOr(Schema.String),
+})
+export type SyncConflict = typeof SyncConflict.Type
+
+export const RecordSyncState = Schema.Struct({
+  pendingFieldIds: Schema.Array(Schema.String),
+  pendingCreate: Schema.Boolean,
+  conflicts: Schema.Array(SyncConflict),
+  /** The synced objects this record comes from right now. */
+  syncedFrom: Schema.Array(
+    Schema.Struct({
+      bindingId: Schema.String,
+      connector: Schema.String,
+      connectorLabel: Schema.String,
+      objectType: Schema.String,
+    }),
+  ),
+})
+export type RecordSyncState = typeof RecordSyncState.Type
+
+export const FailedSyncJob = Schema.Struct({
+  id: Schema.Number,
+  kind: Schema.String,
+  payload: Opaque,
+  attempts: Schema.Number,
+  lastError: Schema.NullOr(Schema.String),
+  finishedAt: Schema.NullOr(Schema.String),
+})
+export type FailedSyncJob = typeof FailedSyncJob.Type
+
+// ── integrations: Zero ───────────────────────────────────────────────────────────
+
+export const ZeroStatus = Schema.Struct({
+  connected: Schema.Boolean,
+  workspaceName: Schema.NullOr(Schema.String),
+  lastSyncAt: Schema.NullOr(Schema.String),
+  lastError: Schema.NullOr(Schema.String),
+})
+export type ZeroStatus = typeof ZeroStatus.Type
+
+/** Connecting either succeeds, or — the key sees several workspaces and none was
+ *  named — asks which one (call again with `workspaceId`). */
+export const ZeroConnectResult = Schema.Union([
+  Schema.Struct({ kind: Schema.Literal("connected"), status: ZeroStatus }),
+  Schema.Struct({
+    kind: Schema.Literal("chooseWorkspace"),
+    workspaces: Schema.Array(Schema.Struct({ id: Schema.String, name: Schema.String })),
+  }),
+])
+export type ZeroConnectResult = typeof ZeroConnectResult.Type
+
+// ── integrations: other providers ────────────────────────────────────────────────
+// Every status carries `configured` (false = the deployment lacks the provider's
+// server credentials, so connecting cannot start) and `connected`.
+
+const NullStr = Schema.NullOr(Schema.String)
+
+export const LinearStatus = Schema.Struct({
+  configured: Schema.Boolean,
+  connected: Schema.Boolean,
+  viewerId: NullStr,
+  viewerName: NullStr,
+  lastSyncAt: NullStr,
+  lastError: NullStr,
+  /** Paste into Linear's webhook config. */
+  webhookUrl: NullStr,
+  /** A signing secret is stored (required to accept webhooks). */
+  webhookConfigured: Schema.Boolean,
+})
+export type LinearStatus = typeof LinearStatus.Type
+
+export const PosthogRegion = Schema.Literals(["us", "eu", "custom"])
+export type PosthogRegion = typeof PosthogRegion.Type
+
+export const PosthogStatus = Schema.Struct({
+  configured: Schema.Boolean,
+  connected: Schema.Boolean,
+  host: NullStr,
+  region: Schema.NullOr(PosthogRegion),
+  projectId: NullStr,
+  projectName: NullStr,
+  lastSyncAt: NullStr,
+  lastError: NullStr,
+  webhookUrl: NullStr,
+  /** Send `webhookToken` as this header. */
+  webhookTokenHeader: Schema.String,
+  /** Admin-only; null for members. */
+  webhookToken: NullStr,
+})
+export type PosthogStatus = typeof PosthogStatus.Type
+
+export const ApolloStatus = Schema.Struct({
+  configured: Schema.Boolean,
+  connected: Schema.Boolean,
+  lastValidatedAt: NullStr,
+  lastError: NullStr,
+  /** Apollo enrichment keys a field can be mapped from. */
+  enrichmentFields: Schema.Array(Schema.Struct({ key: Schema.String, label: Schema.String })),
+})
+export type ApolloStatus = typeof ApolloStatus.Type
+
+export const ClayStatus = Schema.Struct({
+  configured: Schema.Boolean,
+  connected: Schema.Boolean,
+  /** Paste into Clay's HTTP API column. */
+  callbackUrl: NullStr,
+  /** Send `callbackSecret` as this header. */
+  callbackSecretHeader: Schema.String,
+  /** Admin-only; null for members. */
+  callbackSecret: NullStr,
+  hasTableWebhook: Schema.Boolean,
+  hasApiKey: Schema.Boolean,
+  newRowConceptId: NullStr,
+  newRowAutoCreate: Schema.Boolean,
+  lastValidatedAt: NullStr,
+  lastError: NullStr,
+})
+export type ClayStatus = typeof ClayStatus.Type
+
+/** The caller's own Google account (each member connects their own). */
+export const GoogleStatus = Schema.Struct({
+  configured: Schema.Boolean,
+  connected: Schema.Boolean,
+  email: NullStr,
+  scopes: Schema.Array(Schema.String),
+  lastSyncAt: NullStr,
+  lastError: NullStr,
+  calendarWatchExpiresAt: NullStr,
+})
+export type GoogleStatus = typeof GoogleStatus.Type
+
+export const SlackStatus = Schema.Struct({
+  configured: Schema.Boolean,
+  /** The org's bot install. */
+  connected: Schema.Boolean,
+  teamId: NullStr,
+  teamName: NullStr,
+  botUserId: NullStr,
+  scopes: Schema.Array(Schema.String),
+  lastSyncAt: NullStr,
+  lastError: NullStr,
+  /** Inbound URLs to paste into the Slack app config. */
+  eventsUrl: NullStr,
+  commandsUrl: NullStr,
+  interactivityUrl: NullStr,
+  /** The caller's own (user-token) connection, layered on the bot. */
+  user: Schema.Struct({
+    connected: Schema.Boolean,
+    slackUserId: NullStr,
+    slackUserName: NullStr,
+    scopes: Schema.Array(Schema.String),
+  }),
+})
+export type SlackStatus = typeof SlackStatus.Type
+
+/** Where to send the browser to finish an OAuth connect (as the same user). */
+export const OAuthStart = Schema.Struct({ url: Schema.String })
+export type OAuthStart = typeof OAuthStart.Type
+
+/** The per-org integration toggles. */
+export const IntegrationSettings = Schema.Struct({
+  googleWatchEnabled: Schema.Boolean,
+  slackSyncEnabled: Schema.Boolean,
+  posthogSyncEnabled: Schema.Boolean,
+  apolloEnrichCacheEnabled: Schema.Boolean,
+  apolloEnrichCacheTtlDays: Schema.Number,
+  analyticsCacheTtlMs: Schema.Number,
+})
+export type IntegrationSettings = typeof IntegrationSettings.Type
+
+/** null wherever the org inherits the deployment default. */
+export const IntegrationOverrides = Schema.Struct({
+  googleWatchEnabled: Schema.NullOr(Schema.Boolean),
+  slackSyncEnabled: Schema.NullOr(Schema.Boolean),
+  posthogSyncEnabled: Schema.NullOr(Schema.Boolean),
+  apolloEnrichCacheEnabled: Schema.NullOr(Schema.Boolean),
+  apolloEnrichCacheTtlDays: Schema.NullOr(Schema.Number),
+  analyticsCacheTtlMs: Schema.NullOr(Schema.Number),
+})
+export type IntegrationOverrides = typeof IntegrationOverrides.Type
+
+export const CapabilityIntegration = Schema.Literals(["google", "slack"])
+export type CapabilityIntegration = typeof CapabilityIntegration.Type
+
+export const CapabilityInfo = Schema.Struct({
+  id: Schema.String,
+  label: Schema.String,
+  description: Schema.String,
+  /** Reads other people's data or acts as the user; off unless an admin opts in. */
+  sensitive: Schema.Boolean,
+  defaultEnabled: Schema.Boolean,
+  implies: Schema.Array(Schema.String),
+})
+export type CapabilityInfo = typeof CapabilityInfo.Type
+
+export const CapabilityStatus = Schema.Struct({
+  catalog: Schema.Struct({
+    google: Schema.Array(CapabilityInfo),
+    slack: Schema.Array(CapabilityInfo),
+  }),
+  effective: Schema.Struct({
+    google: Schema.Array(Schema.String),
+    slack: Schema.Array(Schema.String),
+  }),
+  overrides: Schema.Struct({
+    google: Schema.optional(Schema.Array(Schema.String)),
+    slack: Schema.optional(Schema.Array(Schema.String)),
+  }),
+})
+export type CapabilityStatus = typeof CapabilityStatus.Type
+
+export const IntegrationSettingsState = Schema.Struct({
+  effective: IntegrationSettings,
+  overrides: IntegrationOverrides,
+  defaults: IntegrationSettings,
+  capabilities: CapabilityStatus,
+  canEdit: Schema.Boolean,
+})
+export type IntegrationSettingsState = typeof IntegrationSettingsState.Type
+
+/** A partial patch: a key set to null returns it to the deployment default. */
+export const IntegrationSettingsPatch = Schema.Struct({
+  googleWatchEnabled: Schema.optional(Schema.NullOr(Schema.Boolean)),
+  slackSyncEnabled: Schema.optional(Schema.NullOr(Schema.Boolean)),
+  posthogSyncEnabled: Schema.optional(Schema.NullOr(Schema.Boolean)),
+  apolloEnrichCacheEnabled: Schema.optional(Schema.NullOr(Schema.Boolean)),
+  apolloEnrichCacheTtlDays: Schema.optional(Schema.NullOr(Schema.Number)),
+  analyticsCacheTtlMs: Schema.optional(Schema.NullOr(Schema.Number)),
+  /** `{ google: [...] }` replaces that selection; null resets it. */
+  capabilities: Schema.optional(
+    Schema.Struct({
+      google: Schema.optional(Schema.NullOr(Schema.Array(Schema.String))),
+      slack: Schema.optional(Schema.NullOr(Schema.Array(Schema.String))),
+    }),
+  ),
+})
+export type IntegrationSettingsPatch = typeof IntegrationSettingsPatch.Type
+
 // ── @ mentions ──────────────────────────────────────────────────────────────────
 
 /** What an `@` mention can point at. Mirrored by `engine/domain/mentions.ts` and
@@ -2003,6 +2417,14 @@ export class KahunaRpcs extends RpcGroup.make(
     success: Concept,
     error: RpcError,
   }),
+  // Set (or clear with null) whether a concept's records show in the task list.
+  // Admin-gated; allowed on managed (integration) concepts — it shapes the task
+  // list, not the concept's schema or data.
+  Rpc.make("setConceptTaskSource", {
+    payload: { id: Schema.String, taskSource: Schema.NullOr(TaskSource) },
+    success: Concept,
+    error: RpcError,
+  }),
   // Set (or clear with null) the field used as a concept's record version display label
   // ("title"). Admin-gated (a schema-shaping choice). Rejected for managed concepts
   // (the integration owns it).
@@ -2504,6 +2926,13 @@ export class KahunaRpcs extends RpcGroup.make(
       limit: Schema.optional(Schema.Number),
     },
     success: Schema.Array(Task),
+    error: RpcError,
+  }),
+  // Records of concepts shown in the task list (`Concept.taskSource`) that are
+  // open and assigned to the caller, across every such concept the caller can read.
+  Rpc.make("listTaskRecords", {
+    payload: {},
+    success: Schema.Array(TaskRecord),
     error: RpcError,
   }),
   // Batch-resolve task subjects (record ids) to routable record versions +
@@ -3170,6 +3599,227 @@ export class KahunaRpcs extends RpcGroup.make(
       action: AccessActionName,
     },
     success: ExplainAccess,
+    error: RpcError,
+  }),
+  // ── integrations: synced objects ───────────────────────────────────────────────
+  // A binding's calls are open to an admin or the member whose connection it is
+  // (each member's Google calendar is theirs); anyone else gets FORBIDDEN.
+  // Setup refusals keep their codes: PENDING_CHANGES / SYNC_RUNNING / RESETTING
+  // (409), NOT_FOUND (404), FORBIDDEN (403), the mapping codes (400).
+  /** Synced objects: every one for an admin, else the caller's own connections'. */
+  Rpc.make("listSyncBindings", {
+    payload: {},
+    success: Schema.Array(SyncBinding),
+    error: RpcError,
+  }),
+  Rpc.make("setSyncEnabled", {
+    payload: { bindingId: Schema.String, enabled: Schema.Boolean },
+    success: Schema.Void,
+    error: RpcError,
+  }),
+  Rpc.make("setSyncMode", {
+    payload: { bindingId: Schema.String, mode: SyncMode },
+    success: Schema.Void,
+    error: RpcError,
+  }),
+  /** Pull now (queued). NOT_ENABLED while off. */
+  Rpc.make("syncNow", {
+    payload: { bindingId: Schema.String },
+    success: Schema.Void,
+    error: RpcError,
+  }),
+  /** What a reset would delete (`purge`) and leave in place, unlinked (`keep`). */
+  Rpc.make("getSyncResetPreview", {
+    payload: { bindingId: Schema.String },
+    success: Schema.Struct({ purge: Schema.Number, keep: Schema.Number }),
+    error: RpcError,
+  }),
+  /** Switch off and delete what it imported (runs as a job). */
+  Rpc.make("resetSync", {
+    payload: { bindingId: Schema.String },
+    success: Schema.Void,
+    error: RpcError,
+  }),
+  Rpc.make("getSyncMapping", {
+    payload: { bindingId: Schema.String },
+    success: SyncMapping,
+    error: RpcError,
+  }),
+  /** Re-point the object. A member's concept (non-null `conceptId`) needs an admin. */
+  Rpc.make("saveSyncMapping", {
+    payload: { bindingId: Schema.String, ...SyncMappingInput },
+    success: Schema.Void,
+    error: RpcError,
+  }),
+  /** A few remote objects as a (possibly unsaved) mapping would land. Writes nothing. */
+  Rpc.make("previewSyncMapping", {
+    payload: { bindingId: Schema.String, ...SyncMappingInput },
+    success: Schema.Array(SyncPreviewRow),
+    error: RpcError,
+  }),
+  Rpc.make("getSyncScope", {
+    payload: { bindingId: Schema.String },
+    success: SyncScope,
+    error: RpcError,
+  }),
+  Rpc.make("setSyncScopeMode", {
+    payload: { bindingId: Schema.String, mode: SyncScopeMode },
+    success: Schema.Void,
+    error: RpcError,
+  }),
+  /** Remote objects to pick from, newest first. BROWSE_UNSUPPORTED if it can't list. */
+  Rpc.make("browseSyncRemote", {
+    payload: {
+      bindingId: Schema.String,
+      search: Schema.optional(Schema.NullOr(Schema.String)),
+      page: Schema.optional(Schema.NullOr(Schema.String)),
+    },
+    success: Schema.Struct({
+      items: Schema.Array(SyncRemoteItem),
+      nextPage: Schema.NullOr(Schema.String),
+    }),
+    error: RpcError,
+  }),
+  /** Include / exclude / clear remote objects; acted on right away. */
+  Rpc.make("setSyncPicks", {
+    payload: { bindingId: Schema.String, picks: Schema.Array(SyncPickChange) },
+    success: Schema.Struct({ fetched: Schema.Number, released: Schema.Number }),
+    error: RpcError,
+  }),
+  /** Pick the next `count` newest remote objects. */
+  Rpc.make("includeNextSync", {
+    payload: { bindingId: Schema.String, count: Schema.Number },
+    success: Schema.Struct({ added: Schema.Number }),
+    error: RpcError,
+  }),
+  /** Stop syncing one record (an admin, or the owner of every connection it comes from). */
+  Rpc.make("stopSyncingRecord", {
+    payload: { recordId: Schema.String },
+    success: Schema.Struct({ bindings: Schema.Number }),
+    error: RpcError,
+  }),
+  /** One record's pending pushes + conflicts (needs read access to the record). */
+  Rpc.make("getRecordSyncState", {
+    payload: { recordId: Schema.String },
+    success: RecordSyncState,
+    error: RpcError,
+  }),
+  /** Open conflicts, org-wide. Admin. */
+  Rpc.make("listSyncConflicts", {
+    payload: {},
+    success: Schema.Array(SyncConflict),
+    error: RpcError,
+  }),
+  /** "remote" settles; "local" re-applies through the ordinary write (and pushes). */
+  Rpc.make("resolveSyncConflict", {
+    payload: { id: Schema.String, keep: Schema.Literals(["local", "remote"]) },
+    success: Schema.Void,
+    error: RpcError,
+  }),
+  /** Dead sync jobs. Admin. */
+  Rpc.make("listFailedSyncJobs", {
+    payload: {},
+    success: Schema.Array(FailedSyncJob),
+    error: RpcError,
+  }),
+  Rpc.make("retrySyncJob", {
+    payload: { id: Schema.Number },
+    success: Schema.Void,
+    error: RpcError,
+  }),
+
+  // ── integrations: Zero ─────────────────────────────────────────────────────────
+  Rpc.make("getZeroStatus", { payload: {}, success: ZeroStatus, error: RpcError }),
+  /** Admin. INVALID_API_KEY / NO_WORKSPACE (400), WORKSPACE_CHANGE_UNSUPPORTED (409). */
+  Rpc.make("connectZero", {
+    payload: { apiKey: Schema.String, workspaceId: Schema.optional(Schema.NullOr(Schema.String)) },
+    success: ZeroConnectResult,
+    error: RpcError,
+  }),
+  /** Admin. */
+  Rpc.make("disconnectZero", { payload: {}, success: Schema.Void, error: RpcError }),
+
+  // ── integrations: other providers ─────────────────────────────────────────────
+  // Connect / disconnect of an org-wide provider is admin; Google and the Slack
+  // user token are the caller's own. Connect refusals: API_KEY_REQUIRED,
+  // INVALID_API_KEY (message = the provider's reason), NO_CAPABILITIES_ENABLED.
+  Rpc.make("getLinearStatus", { payload: {}, success: LinearStatus, error: RpcError }),
+  Rpc.make("connectLinear", {
+    payload: { apiKey: Schema.String, webhookSecret: Schema.optional(NullStr) },
+    success: LinearStatus,
+    error: RpcError,
+  }),
+  Rpc.make("disconnectLinear", { payload: {}, success: Schema.Void, error: RpcError }),
+  Rpc.make("getPosthogStatus", { payload: {}, success: PosthogStatus, error: RpcError }),
+  /** `host` is required for region "custom"; no `projectId` = the first project. */
+  Rpc.make("connectPosthog", {
+    payload: {
+      apiKey: Schema.String,
+      region: PosthogRegion,
+      host: Schema.optional(NullStr),
+      projectId: Schema.optional(NullStr),
+    },
+    success: PosthogStatus,
+    error: RpcError,
+  }),
+  Rpc.make("disconnectPosthog", { payload: {}, success: Schema.Void, error: RpcError }),
+  Rpc.make("getApolloStatus", { payload: {}, success: ApolloStatus, error: RpcError }),
+  Rpc.make("connectApollo", {
+    payload: { apiKey: Schema.String },
+    success: ApolloStatus,
+    error: RpcError,
+  }),
+  /** Also drops the org's cached enrichment data. */
+  Rpc.make("disconnectApollo", { payload: {}, success: Schema.Void, error: RpcError }),
+  Rpc.make("getClayStatus", { payload: {}, success: ClayStatus, error: RpcError }),
+  Rpc.make("connectClay", {
+    payload: {
+      tableWebhookUrl: Schema.String,
+      apiKey: Schema.optional(NullStr),
+      newRowConceptId: Schema.optional(NullStr),
+      newRowMapping: Schema.optional(Schema.Record(Schema.String, Schema.String)),
+    },
+    success: ClayStatus,
+    error: RpcError,
+  }),
+  Rpc.make("disconnectClay", { payload: {}, success: Schema.Void, error: RpcError }),
+  Rpc.make("getGoogleStatus", { payload: {}, success: GoogleStatus, error: RpcError }),
+  /** Starts the caller's own Google OAuth; open `url` in a browser signed in as them.
+   *  `capabilities` narrows the enabled ones; none = all enabled. */
+  Rpc.make("startGoogleConnect", {
+    payload: {
+      returnTo: Schema.optional(NullStr),
+      capabilities: Schema.optional(Schema.Array(Schema.String)),
+    },
+    success: OAuthStart,
+    error: RpcError,
+  }),
+  Rpc.make("disconnectGoogle", { payload: {}, success: Schema.Void, error: RpcError }),
+  Rpc.make("getSlackStatus", { payload: {}, success: SlackStatus, error: RpcError }),
+  /** Admin: the workspace bot install. */
+  Rpc.make("startSlackConnect", {
+    payload: { returnTo: Schema.optional(NullStr) },
+    success: OAuthStart,
+    error: RpcError,
+  }),
+  /** The caller's own Slack user token (the bot must be installed). */
+  Rpc.make("startSlackUserConnect", {
+    payload: { returnTo: Schema.optional(NullStr) },
+    success: OAuthStart,
+    error: RpcError,
+  }),
+  /** Admin: also disconnects every member's user token. */
+  Rpc.make("disconnectSlack", { payload: {}, success: Schema.Void, error: RpcError }),
+  Rpc.make("disconnectSlackUser", { payload: {}, success: Schema.Void, error: RpcError }),
+  Rpc.make("getIntegrationSettings", {
+    payload: {},
+    success: IntegrationSettingsState,
+    error: RpcError,
+  }),
+  /** Admin. INVALID_FIELD / INVALID_VALUE (message = the key), MISSING_FIELDS. */
+  Rpc.make("updateIntegrationSettings", {
+    payload: IntegrationSettingsPatch,
+    success: IntegrationSettingsState,
     error: RpcError,
   }),
 ) {}

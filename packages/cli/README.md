@@ -115,6 +115,45 @@ naming the command to run instead:
 The package manager's output goes to **stderr** with all other chatter, so
 `kahuna cli update --json` stays parseable.
 
+## Integrations
+
+A **synced object** is one remote object type of one connection — Zero
+companies, Linear issues, a member's Google calendar events — importing into a
+concept. Name it by `<connector>.<object>` (`zero.company`), by `<object>` when
+only one connection has it, or by id. Nothing is imported until it is enabled.
+
+```bash
+kahuna integration zero connect --api-key -  < key.txt   # admin; or omit to be asked
+kahuna integration list                                   # every synced object + health
+kahuna integration mapping set zero.company --concept Vendor \
+  --map name=Name --map domain=Website --match domain --dry-run   # preview a few
+kahuna integration mapping set zero.company --concept Vendor \
+  --map name=Name --map domain=Website --match domain
+kahuna integration enable zero.company                    # first sync is queued
+kahuna integration update zero.deal --mode two-way --scope selected
+kahuna integration record add zero.deal --next 25          # pick the 25 newest
+kahuna integration reset zero.company --yes               # off + delete what it imported
+kahuna integration conflict list
+kahuna integration conflict resolve <id> --keep local
+```
+
+Connecting is per provider (`integration <provider> get|connect|disconnect`);
+the rest (`list`, `mapping`, `enable`, `record`, `reset`, …) works for every one.
+
+```bash
+kahuna integration linear connect --api-key - < key.txt   # key-based, admin
+kahuna integration posthog connect --region eu
+kahuna integration apollo connect
+kahuna integration clay connect --table-webhook <url> --new-rows Lead --map email=Email
+kahuna integration google connect                         # OAuth: opens the browser
+kahuna integration slack connect                          # workspace install, admin
+kahuna integration slack connect --me                     # your own Slack account
+kahuna integration settings set --slack-sync off --google-capabilities calendar
+```
+
+OAuth connects print a consent URL and open it; finish in a browser signed in to
+Kahuna as the same user as the CLI — the callback refuses anyone else.
+
 ## What it cannot do yet
 
 - **Unattended CI.** A session expires, and `kahuna auth token create` needs
@@ -126,6 +165,30 @@ The package manager's output goes to **stderr** with all other chatter, so
   than returning a truncated list that looks complete.
 
 ## Development
+
+Run from the repo root without building or installing globally:
+
+```bash
+bun run cli help
+bun run cli --version
+```
+
+To make `kahuna` available from any directory, build and link this workspace:
+
+```bash
+bun run cli:build
+npm link --workspace @kahunalabs/cli --ignore-scripts
+kahuna --version
+```
+
+The link runs the built bundle. After source changes, rerun `bun run cli:build`,
+or use `bun run cli` to run the current source directly.
+
+For a local deployment, start `bun run serve` in another terminal, then sign in:
+
+```bash
+kahuna auth login --host http://localhost:3100 --browser
+```
 
 ```bash
 bun run --cwd packages/cli test      # unit tests, no server needed

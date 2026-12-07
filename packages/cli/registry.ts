@@ -84,6 +84,15 @@ export const VERBS = new Set([
   "changed",
   "runs",
   "test",
+  // Integrations: a provider is connected, not created; a synced object is
+  // switched on and off, not archived — archiving would imply its records go.
+  "connect",
+  "disconnect",
+  "enable",
+  "disable",
+  "reset",
+  "resolve",
+  "retry",
 ] as const)
 
 export class Registry {

@@ -1,3 +1,4 @@
+import type { ZeroConnectResult, ZeroStatus } from "@kahunalabs/contract"
 import { eq } from "drizzle-orm"
 import { zeroConnection } from "#db"
 import { db } from "./db"
@@ -13,13 +14,13 @@ import { decryptToken, encryptToken } from "./integrations/crypto"
 import { connectorFailure } from "./integrations/errors"
 import { sleepBeforeRetry } from "./integrations/http"
 import type { ProvisionConceptSpec } from "./integrations/records"
+import { IntegrationRefused } from "./integrations/refused"
 import {
   bindingsForConnection,
   registerConnector,
   SyncFatal,
   syncConnection,
 } from "./integrations/sync"
-import { resolveAdmin, resolveOrg } from "./session"
 
 /**
  * Zero CRM (zero.inc) — companies, contacts and deals, one-way or two-way.
@@ -43,8 +44,6 @@ const PAGE_OVERLAP = 10
 /** Incremental runs re-read `updatedAt >= since - 1 min` (clock skew, races). */
 const INCREMENTAL_OVERLAP_MS = 60_000
 const STAGE_CACHE_MS = 5 * 60_000
-
-const json = (body: unknown, status = 200) => Response.json(body, { status })
 
 type ZeroConn = typeof zeroConnection.$inferSelect
 
@@ -540,15 +539,18 @@ const connectionForOrg = async (orgId: string) => {
   return row ?? null
 }
 
-export async function connectZero(req: Request) {
-  const org = await resolveAdmin(req)
-  if (!org.ok) return json({ error: org.code }, org.status)
-  const body = (await req.json().catch(() => null)) as {
-    apiKey?: unknown
-    workspaceId?: unknown
-  } | null
-  const token = typeof body?.apiKey === "string" ? body.apiKey.trim() : ""
-  if (!token) return json({ error: "API_KEY_REQUIRED" }, 400)
+/**
+ * Connect the org to Zero with an API key. A key that sees several workspaces
+ * and names none answers `chooseWorkspace` — call again with `workspaceId`.
+ * The caller is an admin (the RPC gate).
+ */
+export async function connectZero(
+  orgId: string,
+  actor: string,
+  input: { readonly apiKey: string; readonly workspaceId?: string | null },
+): Promise<ZeroConnectResult> {
+  const token = input.apiKey.trim()
+  if (!token) throw new IntegrationRefused("API_KEY_REQUIRED", 400)
 
   let workspaces: Array<{ id: string; name: string }>
   try {
@@ -559,29 +561,27 @@ export async function connectZero(req: Request) {
       .filter((w) => typeof w.id === "string" && !w.archived)
       .map((w) => ({ id: w.id, name: String(w.name ?? w.id) }))
   } catch (error) {
-    return json(
-      { error: "INVALID_API_KEY", detail: connectorFailure("zero", "connect", error) },
-      400,
-    )
+    throw new IntegrationRefused("INVALID_API_KEY", 400, connectorFailure("zero", "connect", error))
   }
-  if (workspaces.length === 0) return json({ error: "NO_WORKSPACE" }, 400)
-  const wanted = typeof body?.workspaceId === "string" ? body.workspaceId : null
+  if (workspaces.length === 0) throw new IntegrationRefused("NO_WORKSPACE", 400)
+  const wanted = input.workspaceId ?? null
   const workspace = wanted
     ? workspaces.find((w) => w.id === wanted)
     : workspaces.length === 1
       ? workspaces[0]
       : undefined
+  if (wanted && !workspace) throw new IntegrationRefused("UNKNOWN_WORKSPACE", 400)
   // Several workspaces and none picked yet → let the client ask which one.
-  if (!workspace) return json({ error: "WORKSPACE_REQUIRED", workspaces }, 400)
+  if (!workspace) return { kind: "chooseWorkspace", workspaces }
 
-  const existing = await connectionForOrg(org.orgId)
+  const existing = await connectionForOrg(orgId)
   if (existing?.status === "connected" && existing.workspaceId !== workspace.id) {
     // Records are keyed by Zero id; another workspace would sweep them all away.
-    return json({ error: "WORKSPACE_CHANGE_UNSUPPORTED" }, 409)
+    throw new IntegrationRefused("WORKSPACE_CHANGE_UNSUPPORTED", 409)
   }
   const values = {
-    orgId: org.orgId,
-    userId: org.actor,
+    orgId,
+    userId: actor,
     token: encryptToken(token),
     workspaceId: workspace.id,
     workspaceName: workspace.name,
@@ -595,38 +595,34 @@ export async function connectZero(req: Request) {
         .where(eq(zeroConnection.id, existing.id))
         .returning()
     : await db.insert(zeroConnection).values(values).returning()
-  if (!connection) return json({ error: "CONNECTION_WRITE_FAILED" }, 500)
+  if (!connection) throw new IntegrationRefused("CONNECTION_WRITE_FAILED", 500)
   stageCache.delete(connection.id)
   // Queued, not inline: the backfill can be large.
   await syncConnection(zeroConnector, connection)
-  return zeroStatus(req)
+  return { kind: "connected", status: await zeroStatus(orgId) }
 }
 
-export async function disconnectZero(req: Request) {
-  const org = await resolveAdmin(req)
-  if (!org.ok) return json({ error: org.code }, org.status)
-  const connection = await connectionForOrg(org.orgId)
-  if (!connection) return json({ ok: true })
+/** Disconnect: the key is dropped; imported records stay. Admin (the RPC gate). */
+export async function disconnectZero(orgId: string): Promise<void> {
+  const connection = await connectionForOrg(orgId)
+  if (!connection) return
   await db
     .update(zeroConnection)
     .set({ status: "disconnected", token: null, disconnectedAt: new Date() })
     .where(eq(zeroConnection.id, connection.id))
   stageCache.delete(connection.id)
-  return json({ ok: true })
 }
 
-export async function zeroStatus(req: Request) {
-  const org = await resolveOrg(req)
-  if (!org.ok) return json({ error: org.code }, org.status)
-  const connection = await connectionForOrg(org.orgId)
-  if (connection?.status !== "connected") return json({ configured: true, connected: false })
+export async function zeroStatus(orgId: string): Promise<ZeroStatus> {
+  const connection = await connectionForOrg(orgId)
+  if (connection?.status !== "connected")
+    return { connected: false, workspaceName: null, lastSyncAt: null, lastError: null }
   const bindings = await bindingsForConnection("zero", connection.id)
   const times = bindings.map((b) => b.lastSyncAt?.getTime() ?? 0).filter((t) => t > 0)
-  return json({
-    configured: true,
+  return {
     connected: true,
     workspaceName: connection.workspaceName,
     lastSyncAt: times.length > 0 ? new Date(Math.min(...times)).toISOString() : null,
     lastError: bindings.find((b) => b.lastError)?.lastError ?? null,
-  })
+  }
 }

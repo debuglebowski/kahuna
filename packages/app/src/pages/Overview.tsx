@@ -7,16 +7,18 @@ import { isOverdue } from "@/components/record/DueDateControl"
 import { Dot } from "@/components/record/StatusSelect"
 import { Spinner } from "@/components/ui"
 import { Checkbox } from "@/components/ui/checkbox"
-import type { Task } from "@/lib/api"
+import type { Task, TaskRecord } from "@/lib/api"
 import { api } from "@/lib/api"
 import { useSession } from "@/lib/auth-client"
 import {
   KEY,
+  taskRecordsCollection,
   taskStatusesCollection,
   tasksGlobalCollection,
   useRegisterCollection,
 } from "@/lib/collections"
 import { formatDateValue } from "@/lib/dates"
+import { ConceptIcon } from "@/lib/icons"
 import { recordHref } from "@/lib/recordHref"
 import { daysOverdue, openTasksFor } from "@/lib/taskGroups"
 import { pickWelcome } from "@/lib/welcomeMessages"
@@ -24,12 +26,20 @@ import { pickWelcome } from "@/lib/welcomeMessages"
 /** How many tasks the overview previews; the full list lives on /tasks. */
 const PREVIEW = 5
 
+type UpNext =
+  | { readonly kind: "task"; readonly task: Task }
+  | { readonly kind: "record"; readonly record: TaskRecord }
+
+const dueOf = (i: UpNext) => (i.kind === "task" ? i.task.dueAt : i.record.dueAt)
+
 /**
  * The landing page (`/`): a one-screen snack — a random big-title greeting, a
  * row of task metrics, and the viewer's most urgent open tasks (soonest due
  * first, capped at PREVIEW) with a link through to /tasks for the rest.
  * "Mine" = open tasks from the global annotation layer (cross-record) assigned to
- * the session user — done and archived tasks drop off the list.
+ * the session user — done and archived tasks drop off the list — plus the
+ * user's open records of concepts that opted into the task list (e.g. Linear
+ * tickets), which link to their record and can't be ticked off here.
  */
 export function Overview() {
   const navigate = useNavigate()
@@ -40,7 +50,9 @@ export function Overview() {
 
   useRegisterCollection(KEY.tasksGlobal, tasksGlobalCollection)
   useRegisterCollection(KEY.taskStatuses, taskStatusesCollection)
+  useRegisterCollection(KEY.taskRecords, taskRecordsCollection)
   const tasksQ = useLiveQuery((q) => q.from({ t: tasksGlobalCollection }))
+  const recordsQ = useLiveQuery((q) => q.from({ r: taskRecordsCollection }))
   const statusesQ = useLiveQuery((q) => q.from({ s: taskStatusesCollection }))
 
   const statuses = useMemo(
@@ -53,11 +65,19 @@ export function Overview() {
   const { mine, metrics } = useMemo(() => {
     const uid = me?.id
     const now = new Date()
-    const mine = uid
+    const tasks = uid
       ? openTasksFor(tasksQ.data ?? [], uid, (t) => statusById.get(t.statusId ?? "")?.category, now)
       : []
+    // Soonest due first; undated last (stable sort keeps tasks' own order there).
+    const mine: UpNext[] = [
+      ...tasks.map((task) => ({ kind: "task" as const, task })),
+      ...(recordsQ.data ?? []).map((record) => ({ kind: "record" as const, record })),
+    ].sort((a, b) => (dueOf(a) ?? "9999").localeCompare(dueOf(b) ?? "9999"))
     // Day offsets relative to today: >0 overdue, 0 today, <0 future.
-    const offsets = mine.flatMap((t) => (t.dueAt ? [daysOverdue(t.dueAt, now)] : []))
+    const offsets = mine.flatMap((i) => {
+      const due = dueOf(i)
+      return due ? [daysOverdue(due, now)] : []
+    })
     return {
       mine,
       metrics: [
@@ -67,7 +87,7 @@ export function Overview() {
         { label: "Next 7 days", value: offsets.filter((d) => d < 0 && d >= -7).length },
       ],
     }
-  }, [tasksQ.data, statusById, me?.id])
+  }, [tasksQ.data, recordsQ.data, statusById, me?.id])
 
   const complete = useMutation({
     mutationFn: (t: Task) => api.setTaskStatus(t.id, t.version, doneStatus?.id ?? ""),
@@ -88,13 +108,16 @@ export function Overview() {
   const err = complete.error ?? open.error
 
   const body = () => {
-    if (tasksQ.isLoading || statusesQ.isLoading) return <Spinner />
+    if (tasksQ.isLoading || statusesQ.isLoading || recordsQ.isLoading) return <Spinner />
     if (mine.length === 0)
       return <EmptyBox>Nothing assigned to you. Savor it while it lasts.</EmptyBox>
     return (
       <div className="overflow-hidden rounded-xl border bg-card shadow-sm">
         <div className="divide-y divide-border">
-          {mine.slice(0, PREVIEW).map((t) => {
+          {mine.slice(0, PREVIEW).map((item) => {
+            if (item.kind === "record")
+              return <RecordRow key={item.record.recordId} r={item.record} />
+            const t = item.task
             const status = statusById.get(t.statusId ?? "")
             return (
               <div key={t.id} className="flex items-center gap-2.5 px-4 py-3">
@@ -118,13 +141,7 @@ export function Overview() {
                     {status.name}
                   </span>
                 )}
-                {t.dueAt && (
-                  <span
-                    className={`shrink-0 text-xs ${isOverdue(t.dueAt) ? "font-medium text-destructive" : "text-muted-foreground"}`}
-                  >
-                    {formatDateValue(t.dueAt)}
-                  </span>
-                )}
+                {t.dueAt && <DueText due={t.dueAt} />}
               </div>
             )
           })}
@@ -169,6 +186,37 @@ export function Overview() {
         </div>
         {body()}
       </section>
+    </div>
+  )
+}
+
+function DueText({ due }: { due: string }) {
+  return (
+    <span
+      className={`shrink-0 text-xs ${isOverdue(due) ? "font-medium text-destructive" : "text-muted-foreground"}`}
+    >
+      {formatDateValue(due)}
+    </span>
+  )
+}
+
+/** A task-list record (e.g. a Linear ticket): opens the record; no checkbox. */
+function RecordRow({ r }: { r: TaskRecord }) {
+  return (
+    <div className="flex items-center gap-2.5 px-4 py-3">
+      <span className="flex size-4 shrink-0 items-center justify-center text-muted-foreground">
+        <ConceptIcon value={r.conceptIcon || "lucide:CircleDot"} size={14} />
+      </span>
+      <Link
+        to={recordHref(r.recordVersionId)}
+        className="min-w-0 flex-1 truncate text-sm text-foreground hover:underline"
+      >
+        {r.title}
+      </Link>
+      <span className="shrink-0 text-xs text-muted-foreground">
+        {r.status ? `${r.conceptName} · ${r.status}` : r.conceptName}
+      </span>
+      {r.dueAt && <DueText due={r.dueAt} />}
     </div>
   )
 }

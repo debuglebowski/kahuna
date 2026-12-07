@@ -1,18 +1,14 @@
 import { randomUUID } from "node:crypto"
 import { eq } from "drizzle-orm"
+import type { Effect } from "effect"
 import { afterEach, beforeEach, describe, expect, it } from "vitest"
 import { posthogConnection, posthogPersonMetric } from "#db"
 import { auth } from "./auth"
 import { db } from "./db"
 import { decryptToken, encryptToken } from "./integrations/crypto"
-import {
-  connectPosthog,
-  posthogRequest,
-  posthogStatus,
-  setPosthogFetchForTest,
-  syncPosthogConnection,
-} from "./posthog"
+import { posthogRequest, setPosthogFetchForTest, syncPosthogConnection } from "./posthog"
 import { createUserDirect } from "./provision"
+import { rpcAs } from "./rpc-test-client"
 
 const cookieHeader = (res: Response): string =>
   (res.headers.get("set-cookie") ?? "")
@@ -44,17 +40,21 @@ const signUpAndOrg = async () => {
 const okJson = (body: unknown) =>
   new Response(JSON.stringify(body), { headers: { "content-type": "application/json" } })
 
-const postConnect = (actor: { headers: Headers }, body: unknown) => {
-  const headers = new Headers(actor.headers)
-  headers.set("content-type", "application/json")
-  return connectPosthog(
-    new Request("http://localhost/api/integrations/posthog/connect", {
-      method: "POST",
-      headers,
-      body: JSON.stringify(body),
-    }),
-  )
+type Client = Parameters<Parameters<ReturnType<typeof rpcAs>["call"]>[0]>[0]
+/** One RPC over the wire, as the actor's sign-in. */
+const rpc = async <A>(actor: { headers: Headers }, f: (c: Client) => Effect.Effect<A, unknown>) => {
+  const api = rpcAs(actor.headers.get("cookie") ?? "")
+  try {
+    return await api.call(f)
+  } finally {
+    await api.dispose()
+  }
 }
+
+const postConnect = (
+  actor: { headers: Headers },
+  input: { apiKey: string; region: "us" | "eu" | "custom" },
+) => rpc(actor, (c) => c.connectPosthog(input))
 
 describe("PostHog integration", () => {
   const oldEnv = { ...process.env }
@@ -149,9 +149,7 @@ describe("PostHog integration", () => {
       return new Response("unexpected", { status: 500 })
     })
 
-    const res = await postConnect(actor, { apiKey: "phx_live_key", region: "us" })
-    expect(res.status).toBe(200)
-    const payload = (await res.json()) as Record<string, unknown>
+    const payload = await postConnect(actor, { apiKey: "phx_live_key", region: "us" })
     expect(payload.connected).toBe(true)
     expect(payload.projectId).toBe("42")
     expect(payload.projectName).toBe("Marketing")
@@ -173,10 +171,10 @@ describe("PostHog integration", () => {
   it("rejects a bad key with a 400", async () => {
     const actor = await signUpAndOrg()
     setPosthogFetchForTest(async () => new Response("unauthorized", { status: 401 }))
-    const res = await postConnect(actor, { apiKey: "phx_bad", region: "eu" })
-    expect(res.status).toBe(400)
-    const payload = (await res.json()) as { error?: string }
-    expect(payload.error).toBe("INVALID_API_KEY")
+    await expect(postConnect(actor, { apiKey: "phx_bad", region: "eu" })).rejects.toMatchObject({
+      code: "INVALID_API_KEY",
+      status: 400,
+    })
   })
 
   it("status reports the connected project shape", async () => {
@@ -191,10 +189,7 @@ describe("PostHog integration", () => {
       apiKey: encryptToken("phx_k"),
       webhookToken: "wh-token",
     })
-    const res = await posthogStatus(
-      new Request("http://localhost/api/integrations/posthog/status", { headers: actor.headers }),
-    )
-    const payload = (await res.json()) as Record<string, unknown>
+    const payload = await rpc(actor, (c) => c.getPosthogStatus({}))
     expect(payload.configured).toBe(true)
     expect(payload.connected).toBe(true)
     expect(payload.region).toBe("eu")
@@ -344,13 +339,26 @@ describe("PostHog integration", () => {
       return okJson({ results: [{ id: 42, name: "Marketing" }] })
     })
 
-    const denied = await postConnect({ headers }, { apiKey: "phx_member_key", region: "us" })
-    expect(denied.status).toBe(403)
-    expect((await denied.json()) as { error?: string }).toMatchObject({ error: "FORBIDDEN" })
+    await expect(
+      postConnect({ headers }, { apiKey: "phx_member_key", region: "us" }),
+    ).rejects.toMatchObject({ code: "FORBIDDEN", status: 403 })
     // Gated BEFORE the key is validated, so a member can't even probe with it.
     expect(seen).toHaveLength(0)
 
     // The owner connects fine.
-    expect((await postConnect(owner, { apiKey: "phx_live_key", region: "us" })).status).toBe(200)
+    expect((await postConnect(owner, { apiKey: "phx_live_key", region: "us" })).connected).toBe(
+      true,
+    )
+
+    // A member reads the status, but not the webhook credential.
+    const asMember = await rpc({ headers }, (c) => c.getPosthogStatus({}))
+    expect(asMember.connected).toBe(true)
+    expect(asMember.webhookToken).toBeNull()
+    // Nor can a member disconnect the org's key.
+    await expect(rpc({ headers }, (c) => c.disconnectPosthog({}))).rejects.toMatchObject({
+      code: "FORBIDDEN",
+      status: 403,
+    })
+    expect((await rpc(owner, (c) => c.getPosthogStatus({}))).connected).toBe(true)
   })
 })

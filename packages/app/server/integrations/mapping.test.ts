@@ -73,6 +73,7 @@ const setup = async () => {
               { key: "domain", name: "Domain", kind: "text" },
               { key: "size", name: "Size", kind: "number" },
               { key: "tier", name: "Tier", kind: "enum", config: { options: ["a", "b"] } },
+              { key: "owner", name: "Owner", kind: "user" },
               { key: "crmId", name: "CRM ID", kind: "text", config: { unique: true } },
             ],
           },
@@ -116,6 +117,7 @@ const setup = async () => {
       { key: "headcount", name: "Headcount", kind: "number" },
       { key: "notes", name: "Notes", kind: "text" },
       { key: "segment", name: "Segment", kind: "enum", config: { options: ["a"] } },
+      { key: "lead", name: "Lead", kind: "user" },
     ],
   })
   const f = mine.fieldMap
@@ -179,6 +181,8 @@ describe("mapping onto a member's concept", () => {
     expect(target.fields.find((x) => x.name === "Headcount")!.accepts).toEqual(["size"])
     expect(target.fields.find((x) => x.name === "Segment")!.accepts).toEqual([])
     expect(target.fields.find((x) => x.name === "Notes")!.accepts).toContain("tier")
+    // A member field takes a member field (and nothing else).
+    expect(target.fields.find((x) => x.name === "Lead")!.accepts).toEqual(["owner"])
 
     await t.mapToMine()
     await runPull(t.binding.id)
@@ -298,6 +302,13 @@ describe("mapping onto a member's concept", () => {
     await saveMapping(t.orgId, t.binding.id, { conceptId: null, fieldMap: {}, matchKey: null })
     const b = await bindingById(t.binding.id)
     expect(b).toMatchObject({ conceptId: own, matchKey: null })
-    expect(Object.keys(b!.fieldMap).sort()).toEqual(["crmId", "domain", "name", "size", "tier"])
+    expect(Object.keys(b!.fieldMap).sort()).toEqual([
+      "crmId",
+      "domain",
+      "name",
+      "owner",
+      "size",
+      "tier",
+    ])
   })
 })

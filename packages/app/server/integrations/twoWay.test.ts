@@ -3,11 +3,11 @@ import { describe, expect, it } from "vitest"
 import { auth } from "../auth"
 import { pool } from "../db"
 import { createUserDirect } from "../provision"
+import { rpcAs } from "../rpc-test-client"
 import { runEngine, systemScope } from "../runtime"
 import { createRecord, updateRecord } from "../use-cases"
 import type { ConnectionRef, Connector, ExternalRecord } from "./connector"
 import { ensureBinding, registerConnector, runPull } from "./sync"
-import { handleSyncRoute } from "./syncRoutes"
 import { enabledBinding } from "./testSupport"
 import {
   listConflicts,
@@ -355,26 +355,26 @@ const addMember = async (orgId: string) => {
   return { userId, headers }
 }
 
-describe("sync routes", () => {
-  const call = async (
+describe("sync RPCs", () => {
+  type Client = Parameters<Parameters<ReturnType<typeof rpcAs>["call"]>[0]>[0]
+  /** One RPC over the wire as `headers`' sign-in (null = signed out). */
+  const rpc = async <A>(
     headers: Headers | null,
-    method: string,
-    path: string,
-    body?: unknown,
-  ): Promise<{ status: number; body: Record<string, unknown> }> => {
-    const h = new Headers(headers ?? undefined)
-    if (body !== undefined) h.set("content-type", "application/json")
-    const url = `http://localhost/api/integrations/sync/${path}`
-    const res = await handleSyncRoute(
-      new Request(url, {
-        method,
-        headers: h,
-        body: body === undefined ? undefined : JSON.stringify(body),
-      }),
-      new URL(url).pathname.split("/").filter(Boolean),
-    )
-    return { status: res.status, body: (await res.json()) as Record<string, unknown> }
+    f: (c: Client) => import("effect").Effect.Effect<A, unknown>,
+  ): Promise<A> => {
+    const api = rpcAs(headers?.get("cookie") ?? "")
+    try {
+      return await api.call(f)
+    } finally {
+      await api.dispose()
+    }
   }
+  /** The status a call answers with: 200, or its RpcError's. */
+  const status = (p: Promise<unknown>) =>
+    p.then(
+      () => 200,
+      (e: { status?: number }) => e.status ?? 500,
+    )
 
   it("a member sets up and enables their own connection's binding, not anyone else's", async () => {
     const t = await setup({ mode: "one_way" })
@@ -385,38 +385,44 @@ describe("sync routes", () => {
     expect(own).toMatchObject({ enabled: false, conceptId: null })
 
     // A member lists only their own bindings; an admin sees all, with whose.
-    const mine = await call(member.headers, "GET", "bindings")
-    expect((mine.body.bindings as Array<{ id: string }>).map((b) => b.id)).toEqual([own.id])
-    const all = await call(t.headers, "GET", "bindings")
-    expect(all.body.bindings).toEqual(
+    const mine = await rpc(member.headers, (c) => c.listSyncBindings({}))
+    expect(mine.map((b) => b.id)).toEqual([own.id])
+    const all = await rpc(t.headers, (c) => c.listSyncBindings({}))
+    expect(all).toEqual(
       expect.arrayContaining([
         expect.objectContaining({ id: own.id, enabled: false, mine: false, ownerName: "Member" }),
         expect.objectContaining({ id: t.binding.id, enabled: true, mine: true }),
       ]),
     )
 
-    expect((await call(member.headers, "POST", `bindings/${own.id}/sync`)).status).toBe(409)
-    expect((await call(member.headers, "GET", `bindings/${t.binding.id}/scope`)).status).toBe(403)
+    expect(await status(rpc(member.headers, (c) => c.syncNow({ bindingId: own.id })))).toBe(409)
     expect(
-      (await call(member.headers, "PUT", `bindings/${t.binding.id}/enabled`, { enabled: false }))
-        .status,
+      await status(rpc(member.headers, (c) => c.getSyncScope({ bindingId: t.binding.id }))),
+    ).toBe(403)
+    expect(
+      await status(
+        rpc(member.headers, (c) => c.setSyncEnabled({ bindingId: t.binding.id, enabled: false })),
+      ),
     ).toBe(403)
     // Mapping into one of the org's concepts is org configuration.
     expect(
-      (
-        await call(member.headers, "PUT", `bindings/${own.id}/mapping`, {
-          conceptId: t.binding.conceptId,
-          fieldMap: {},
-          matchKey: null,
-        })
-      ).status,
+      await status(
+        rpc(member.headers, (c) =>
+          c.saveSyncMapping({
+            bindingId: own.id,
+            conceptId: t.binding.conceptId,
+            fieldMap: {},
+            matchKey: null,
+          }),
+        ),
+      ),
     ).toBe(403)
 
-    const on = await call(member.headers, "PUT", `bindings/${own.id}/enabled`, { enabled: true })
-    expect(on.status).toBe(200)
-    const after = await call(member.headers, "GET", "bindings")
-    expect(after.body.bindings).toEqual([expect.objectContaining({ id: own.id, enabled: true })])
-    expect((await call(member.headers, "POST", `bindings/${own.id}/sync`)).status).toBe(200)
+    await rpc(member.headers, (c) => c.setSyncEnabled({ bindingId: own.id, enabled: true }))
+    expect(await rpc(member.headers, (c) => c.listSyncBindings({}))).toEqual([
+      expect.objectContaining({ id: own.id, enabled: true }),
+    ])
+    expect(await status(rpc(member.headers, (c) => c.syncNow({ bindingId: own.id })))).toBe(200)
   })
 
   it("lists bindings with health; resolves a conflict keeping mine via the write path", async () => {
@@ -428,10 +434,8 @@ describe("sync routes", () => {
     await t.push("d1")
     const recordId = (await t.head("d1")).record_id
 
-    expect((await call(null, "GET", "bindings")).status).toBe(401)
-    const bindings = await call(t.headers, "GET", "bindings")
-    expect(bindings.status).toBe(200)
-    expect(bindings.body.bindings).toEqual([
+    expect(await status(rpc(null, (c) => c.listSyncBindings({})))).toBe(401)
+    expect(await rpc(t.headers, (c) => c.listSyncBindings({}))).toEqual([
       expect.objectContaining({
         id: t.binding.id,
         mode: "two_way",
@@ -441,8 +445,7 @@ describe("sync routes", () => {
       }),
     ])
 
-    const listed = await call(t.headers, "GET", "conflicts")
-    const [conflict] = listed.body.conflicts as Array<Record<string, unknown>>
+    const [conflict] = await rpc(t.headers, (c) => c.listSyncConflicts({}))
     expect(conflict).toMatchObject({
       recordId,
       fieldName: "Stage",
@@ -450,19 +453,13 @@ describe("sync routes", () => {
       localValue: "won",
       remoteValue: "lost",
     })
-    const state = await call(t.headers, "GET", `records/${recordId}`)
-    expect(state.body).toMatchObject({ pendingFieldIds: [], pendingCreate: false })
-    expect(state.body.conflicts).toHaveLength(1)
+    const state = await rpc(t.headers, (c) => c.getRecordSyncState({ recordId }))
+    expect(state).toMatchObject({ pendingFieldIds: [], pendingCreate: false })
+    expect(state.conflicts).toHaveLength(1)
 
-    expect(
-      (await call(t.headers, "POST", `conflicts/${conflict!.id}/resolve`, { keep: "nope" })).status,
-    ).toBe(400)
-    const kept = await call(t.headers, "POST", `conflicts/${conflict!.id}/resolve`, {
-      keep: "local",
-    })
-    expect(kept).toMatchObject({ status: 200, body: { ok: true } })
+    await rpc(t.headers, (c) => c.resolveSyncConflict({ id: conflict!.id, keep: "local" }))
     expect((await t.head("d1")).state[t.f("stage")]).toBe("won")
-    expect((await call(t.headers, "GET", "conflicts")).body.conflicts).toEqual([])
+    expect(await rpc(t.headers, (c) => c.listSyncConflicts({}))).toEqual([])
     // Re-applied as an ordinary edit → queued, then pushed like any other.
     expect(await t.push("d1")).toMatchObject({ pushed: ["stage"], conflicts: [] })
     expect(t.store.get("d1")?.stage).toBe("won")
@@ -471,19 +468,18 @@ describe("sync routes", () => {
   it("switches mode, refuses two-way where unsupported, and hides other orgs' bindings", async () => {
     const t = await setup({ mode: "one_way" })
     const other = await setup({ canPush: false, mode: "one_way" })
-    expect(
-      (await call(t.headers, "POST", `bindings/${t.binding.id}/mode`, { mode: "two_way" })).status,
-    ).toBe(200)
+    await rpc(t.headers, (c) => c.setSyncMode({ bindingId: t.binding.id, mode: "two_way" }))
     const row = await pool.query<{ mode: string }>(
       `SELECT mode FROM integration_binding WHERE id = $1`,
       [t.binding.id],
     )
     expect(row.rows[0]?.mode).toBe("two_way")
-    expect(
-      (await call(other.headers, "POST", `bindings/${other.binding.id}/mode`, { mode: "two_way" }))
-        .status,
-    ).toBe(400)
-    expect((await call(t.headers, "POST", `bindings/${other.binding.id}/sync`)).status).toBe(404)
+    await expect(
+      rpc(other.headers, (c) => c.setSyncMode({ bindingId: other.binding.id, mode: "two_way" })),
+    ).rejects.toMatchObject({ code: "TWO_WAY_UNSUPPORTED", status: 400 })
+    expect(await status(rpc(t.headers, (c) => c.syncNow({ bindingId: other.binding.id })))).toBe(
+      404,
+    )
   })
 
   it("lists dead sync jobs and re-queues one", async () => {
@@ -494,9 +490,10 @@ describe("sync routes", () => {
       [t.orgId, PUSH_JOB],
     )
     const jobId = Number(inserted.rows[0]!.id)
-    const jobs = await call(t.headers, "GET", "jobs")
-    expect(jobs.body.jobs).toEqual([expect.objectContaining({ id: jobId, lastError: "boom" })])
-    expect((await call(t.headers, "POST", `jobs/${jobId}/retry`)).status).toBe(200)
-    expect((await call(t.headers, "GET", "jobs")).body.jobs).toEqual([])
+    expect(await rpc(t.headers, (c) => c.listFailedSyncJobs({}))).toEqual([
+      expect.objectContaining({ id: jobId, lastError: "boom" }),
+    ])
+    await rpc(t.headers, (c) => c.retrySyncJob({ id: jobId }))
+    expect(await rpc(t.headers, (c) => c.listFailedSyncJobs({}))).toEqual([])
   })
 })

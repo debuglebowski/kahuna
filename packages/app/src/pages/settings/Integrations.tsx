@@ -33,15 +33,15 @@ import { useIsAdmin } from "./SettingsLayout"
 import { SyncPanel } from "./SyncPanel"
 
 /**
- * An OAuth connect URL carrying a `returnTo`. Absolute origin so the post-OAuth
- * bounce returns to the origin the user started from (e.g. the Vite dev server),
- * not the API server's :3100.
+ * Start an OAuth connect: the server returns the consent URL, then this browser
+ * goes there. `returnTo` is absolute so the post-OAuth bounce returns to the
+ * origin the user started from (e.g. the Vite dev server), not the API's :3100.
  */
-const connectUrl = (path: string) => {
-  const u = new URL(path, window.location.origin)
-  u.searchParams.set("returnTo", `${window.location.origin}${window.location.pathname}`)
-  return u.pathname + u.search
-}
+const useOAuthStart = (start: (returnTo: string) => Promise<{ url: string }>) =>
+  useMutation({
+    mutationFn: () => start(`${window.location.origin}${window.location.pathname}`),
+    onSuccess: ({ url }) => window.location.assign(url),
+  })
 
 /**
  * A connected card's header actions: Sync (when the connector has one) and
@@ -525,6 +525,7 @@ function GoogleCard() {
     mutationFn: api.disconnectGoogle,
     onSuccess: () => qc.invalidateQueries({ queryKey: ["googleStatus"] }),
   })
+  const connect = useOAuthStart(api.startGoogleConnect)
 
   if (status.isPending) return <Spinner />
   if (status.error) return <p className="text-sm text-destructive">{status.error.message}</p>
@@ -564,9 +565,7 @@ function GoogleCard() {
           <ConnectAction
             name={INTEGRATION_INFO.google.name}
             dataImported={INTEGRATION_INFO.google.dataImported}
-            onConnect={() => {
-              window.location.href = connectUrl("/api/integrations/google/connect")
-            }}
+            onConnect={() => connect.mutate()}
           />
         )
       }
@@ -588,6 +587,7 @@ function GoogleCard() {
       ) : (
         <div className="p-6">
           <RequiredPermissions>{INTEGRATION_INFO.google.permissions}</RequiredPermissions>
+          <Feedback error={connect.error} />
         </div>
       )}
     </IntegrationCard>
@@ -1136,17 +1136,6 @@ function LinearCard() {
                   </span>
                 )}
               </div>
-              {/* Routing token as a header, not a query param — see PostHog above.
-                  For Linear the HMAC signature is the real authenticator; this
-                  only selects the connection. */}
-              {data.webhookToken && (
-                <div>
-                  Add header{" "}
-                  <code className="text-xs">
-                    {data.webhookTokenHeader ?? "x-km-webhook-token"}: {data.webhookToken}
-                  </code>
-                </div>
-              )}
             </div>
           )}
           {data.lastError && <p className="text-destructive">{data.lastError}</p>}
@@ -1336,6 +1325,8 @@ function SlackCard() {
     mutationFn: api.disconnectSlackUser,
     onSuccess: () => qc.invalidateQueries({ queryKey: ["slackStatus"] }),
   })
+  const connect = useOAuthStart(api.startSlackConnect)
+  const connectUser = useOAuthStart(api.startSlackUserConnect)
 
   if (status.isPending) return <Spinner />
   if (status.error) return <p className="text-sm text-destructive">{status.error.message}</p>
@@ -1380,12 +1371,7 @@ function SlackCard() {
             {/* The workspace BOT install is admin-only (per-user Slack connect,
                 offered once the bot exists, stays open to every member). */}
             {admin ? (
-              <Button
-                type="button"
-                onClick={() =>
-                  (window.location.href = connectUrl("/api/integrations/slack/connect"))
-                }
-              >
+              <Button type="button" onClick={() => connect.mutate()} disabled={connect.isPending}>
                 <PlugZap size={15} />
                 Connect
               </Button>
@@ -1444,9 +1430,8 @@ function SlackCard() {
                   type="button"
                   variant="outline"
                   size="sm"
-                  onClick={() =>
-                    (window.location.href = connectUrl("/api/integrations/slack/user/connect"))
-                  }
+                  onClick={() => connectUser.mutate()}
+                  disabled={connectUser.isPending}
                 >
                   <PlugZap size={14} />
                   Connect my account
@@ -1454,11 +1439,14 @@ function SlackCard() {
               </>
             )}
           </div>
-          <Feedback error={disconnect.error ?? sync.error ?? disconnectUser.error} />
+          <Feedback
+            error={disconnect.error ?? sync.error ?? disconnectUser.error ?? connectUser.error}
+          />
         </div>
       ) : (
         <div className="p-6">
           <RequiredPermissions>{INTEGRATION_INFO.slack.permissions}</RequiredPermissions>
+          <Feedback error={connect.error} />
         </div>
       )}
     </IntegrationCard>

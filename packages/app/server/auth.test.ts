@@ -52,7 +52,7 @@ describe("tier 0 (BetterAuth) + scoping", () => {
     const req = new Request("http://localhost/api/concepts", { headers })
     const result = await runScoped(req, listConcepts)
     expect(result.ok).toBe(true)
-    if (result.ok) expect(result.data.length).toBe(8)
+    if (result.ok) expect(result.data.length).toBe(7)
   })
 
   it("org A cannot see org B's recordVersions (404 via session scope)", async () => {
@@ -80,7 +80,7 @@ describe("tier 0 (BetterAuth) + scoping", () => {
       Effect.flatMap(RecordService, (i) => i.create({ conceptName: "Company", fields: {} })),
     )
     const before = await runEngineOrThrow(systemScope(orgId, "system"), listConcepts)
-    expect(before.length).toBe(8)
+    expect(before.length).toBe(7)
 
     await auth.api.deleteOrganization({ body: { organizationId: orgId }, headers })
 

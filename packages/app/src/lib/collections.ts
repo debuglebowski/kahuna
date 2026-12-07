@@ -12,6 +12,7 @@ import type {
   SidebarView,
   Task,
   TaskPriority,
+  TaskRecord,
   TaskStatus,
 } from "@kahunalabs/contract"
 import { createCollection } from "@tanstack/db"
@@ -345,6 +346,16 @@ export const tasksGlobalCollection = createCollection(
     queryFn: async (): Promise<Task[]> => [...(await api.listTasks())],
     queryClient,
     getKey: (t: Task) => t.id,
+  }),
+)
+
+/** Records of other concepts in the caller's task list (`Concept.taskSource`). */
+export const taskRecordsCollection = createCollection(
+  queryCollectionOptions({
+    queryKey: ["live", "taskRecords"],
+    queryFn: async (): Promise<TaskRecord[]> => [...(await api.listTaskRecords())],
+    queryClient,
+    getKey: (r: TaskRecord) => r.recordId,
   }),
 )
 

@@ -1,3 +1,4 @@
+import type { IntegrationSettingsState } from "@kahunalabs/contract"
 import { eq } from "drizzle-orm"
 import { orgIntegrationSettings } from "#db"
 import { db } from "./db"
@@ -8,9 +9,8 @@ import {
   readEnabledCapabilities,
   writeCapabilityOverrides,
 } from "./integrationCapabilities"
-import { canConfigure } from "./policy"
-import { clientIp, routeOf, securityEvent } from "./securityLog"
-import { resolveAdmin, resolveOrg } from "./session"
+import { IntegrationRefused } from "./integrations/refused"
+import { securityEvent } from "./securityLog"
 
 /**
  * Per-org integration settings, with the env vars demoted to DEPLOYMENT
@@ -31,8 +31,6 @@ import { resolveAdmin, resolveOrg } from "./session"
  * 30s. That is fine for operational toggles; if it ever isn't, the `km_events`
  * LISTEN hub in `stream.ts` is where a cross-process invalidation would hang.
  */
-
-const json = (body: unknown, status = 200) => Response.json(body, { status })
 
 /** Fully resolved — every field has a value, nothing is null. */
 export interface IntegrationSettings {
@@ -190,7 +188,7 @@ export const writeIntegrationSettings = async (
   cache.delete(orgId)
 }
 
-// ── HTTP ──────────────────────────────────────────────────────────────────────
+// ── read / update ──────────────────────────────────────────────────────────────────────
 
 const BOOLEAN_KEYS = [
   "googleWatchEnabled",
@@ -212,46 +210,39 @@ const capabilityStatus = async (orgId: string) => ({
 })
 
 /**
- * GET /api/integrations/settings
- *
- * `resolveOrg`, not `resolveAdmin`: /settings/integrations is member-visible, and
- * a member should see WHY the Sync button is gone rather than a blank card.
- * `defaults` ships alongside so the UI can label each control with what the
- * server would do without an override, from one source of truth.
+ * Member-readable: /settings/integrations is member-visible, and a member should
+ * see WHY the Sync button is gone rather than a blank card. `defaults` ships
+ * alongside so the UI can label each control with what the server would do
+ * without an override, from one source of truth.
  */
-export const integrationSettingsStatus = async (req: Request): Promise<Response> => {
-  const org = await resolveOrg(req)
-  if (!org.ok) return json({ error: org.code }, org.status)
-  return json({
-    effective: await readIntegrationSettings(org.orgId),
-    overrides: await readIntegrationOverrides(org.orgId),
-    defaults: deploymentDefaults(),
-    capabilities: await capabilityStatus(org.orgId),
-    canEdit: await canConfigure(org.orgId, org.actor, org.role),
-  })
-}
+export const integrationSettingsState = async (
+  orgId: string,
+  canEdit: boolean,
+): Promise<IntegrationSettingsState> => ({
+  effective: await readIntegrationSettings(orgId),
+  overrides: await readIntegrationOverrides(orgId),
+  defaults: deploymentDefaults(),
+  capabilities: await capabilityStatus(orgId),
+  canEdit,
+})
 
 /**
- * POST /api/integrations/settings — partial patch.
- *
- * `resolveAdmin`: these are org-wide operational state. Not `resolveOwner` —
- * that is reserved for what decides who can get INTO the org (session.ts), and a
- * sync toggle grants nobody access.
+ * Partial patch; admin-gated by the caller. These are org-wide operational
+ * state, not who-gets-in (that is owner-only, session.ts) — a sync toggle grants
+ * nobody access.
  */
-export const updateIntegrationSettings = async (req: Request): Promise<Response> => {
-  const org = await resolveAdmin(req)
-  if (!org.ok) return json({ error: org.code }, org.status)
-
-  const body = (await req.json().catch(() => null)) as Record<string, unknown> | null
-  if (!body || typeof body !== "object") return json({ error: "MISSING_FIELDS" }, 400)
-
+export const updateIntegrationSettings = async (
+  orgId: string,
+  actor: string,
+  body: Readonly<Record<string, unknown>>,
+): Promise<void> => {
   const patch: OverridePatch = {}
 
   for (const key of BOOLEAN_KEYS) {
     if (!(key in body)) continue
     const v = body[key]
     if (v !== null && typeof v !== "boolean")
-      return json({ error: "INVALID_FIELD", field: key }, 400)
+      throw new IntegrationRefused("INVALID_FIELD", 400, key)
     patch[key] = v
   }
 
@@ -262,46 +253,38 @@ export const updateIntegrationSettings = async (req: Request): Promise<Response>
       patch[key] = null
       continue
     }
-    if (typeof v !== "number" || !Number.isInteger(v) || v < NUMERIC_KEYS[key]) {
-      return json({ error: "INVALID_VALUE", field: key }, 400)
-    }
+    if (typeof v !== "number" || !Number.isInteger(v) || v < NUMERIC_KEYS[key])
+      throw new IntegrationRefused("INVALID_VALUE", 400, key)
     patch[key] = v
   }
 
   const fields = Object.keys(patch)
   let capabilityDetail: string | undefined
   if ("capabilities" in body) {
-    const result = applyCapabilityPatch(await readCapabilityOverrides(org.orgId), body.capabilities)
-    if (!result.ok) return json({ error: "INVALID_FIELD", field: result.field }, 400)
-    await writeCapabilityOverrides(org.orgId, result.next)
+    const result = applyCapabilityPatch(await readCapabilityOverrides(orgId), body.capabilities)
+    if (!result.ok) throw new IntegrationRefused("INVALID_FIELD", 400, result.field)
+    await writeCapabilityOverrides(orgId, result.next)
     fields.push("capabilities")
     // Capability ids are not secret and are the point of the audit entry:
     // "who turned on mail send, and when".
-    const effective = await readEnabledCapabilities(org.orgId)
+    const effective = await readEnabledCapabilities(orgId)
     capabilityDetail = Object.entries(effective)
       .map(([k, ids]) => `${k}=${ids.join("+")}`)
       .join(" ")
   }
 
-  if (fields.length === 0) return json({ error: "MISSING_FIELDS" }, 400)
+  if (fields.length === 0) throw new IntegrationRefused("MISSING_FIELDS", 400)
 
-  if (Object.keys(patch).length > 0) await writeIntegrationSettings(org.orgId, patch)
+  if (Object.keys(patch).length > 0) await writeIntegrationSettings(orgId, patch)
   securityEvent({
     event: "integration.settings.updated",
     outcome: "success",
-    actor: org.actor,
-    orgId: org.orgId,
-    route: routeOf(req),
-    ip: clientIp(req.headers),
+    actor,
+    orgId,
     // Which settings changed, not their values.
     detail: {
       fields: fields.join(","),
       ...(capabilityDetail !== undefined && { capabilities: capabilityDetail }),
     },
-  })
-  return json({
-    effective: await readIntegrationSettings(org.orgId),
-    overrides: await readIntegrationOverrides(org.orgId),
-    capabilities: await capabilityStatus(org.orgId),
   })
 }

@@ -94,6 +94,12 @@ export const concepts = pgTable(
     // the value lives in record version state regardless, so a dropped field still
     // resolves (and avoids a delete-order constraint).
     titleFieldId: uuid("title_field_id"),
+    // Opt-in "show in the task list": records of this concept assigned to a member
+    // appear in that member's task list, next to their tasks. Shape
+    // `{ enabled, assigneeFieldId, statusFieldId, closedValues, dueFieldId }` (field
+    // ids). Null = never configured, so a connector may still apply its default;
+    // `enabled: false` is an explicit off that nothing overrides.
+    taskSource: jsonb("task_source"),
     createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
     // Archive marker (mirrors `fields`/`labels`): a non-null value hides the
     // concept from the live list but keeps the row (restorable). A true *delete*

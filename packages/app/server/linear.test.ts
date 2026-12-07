@@ -1,5 +1,6 @@
 import { createHmac, randomUUID } from "node:crypto"
 import { eq } from "drizzle-orm"
+import type { Effect } from "effect"
 import { afterEach, beforeEach, describe, expect, it } from "vitest"
 import { linearConnection } from "#db"
 import { auth } from "./auth"
@@ -16,15 +17,14 @@ import {
 import { enabledBinding } from "./integrations/testSupport"
 import {
   closeLinearIssue,
-  connectLinear,
   handleLinearWebhook,
   linearConnector,
   linearGraphQL,
-  linearStatus,
   setLinearFetchForTest,
   updateLinearIssue,
 } from "./linear"
 import { createUserDirect } from "./provision"
+import { rpcAs } from "./rpc-test-client"
 
 const cookieHeader = (res: Response): string =>
   (res.headers.get("set-cookie") ?? "")
@@ -65,17 +65,19 @@ const queryOf = (init: Parameters<typeof fetch>[1]): { query: string; variables:
   }
 }
 
-const postConnect = (actor: { headers: Headers }, body: unknown) => {
-  const headers = new Headers(actor.headers)
-  headers.set("content-type", "application/json")
-  return connectLinear(
-    new Request("http://localhost/api/integrations/linear/connect", {
-      method: "POST",
-      headers,
-      body: JSON.stringify(body),
-    }),
-  )
+type Client = Parameters<Parameters<ReturnType<typeof rpcAs>["call"]>[0]>[0]
+/** One RPC over the wire, as the actor's sign-in. */
+const rpc = async <A>(actor: { headers: Headers }, f: (c: Client) => Effect.Effect<A, unknown>) => {
+  const api = rpcAs(actor.headers.get("cookie") ?? "")
+  try {
+    return await api.call(f)
+  } finally {
+    await api.dispose()
+  }
 }
+
+const postConnect = (actor: { headers: Headers }, input: { apiKey: string }) =>
+  rpc(actor, (c) => c.connectLinear(input))
 
 const insertConnection = async (
   actor: { orgId: string; userId: string },
@@ -180,9 +182,7 @@ describe("Linear integration", () => {
       return new Response("unexpected", { status: 500 })
     })
 
-    const res = await postConnect(actor, { apiKey: "lin_live_key" })
-    expect(res.status).toBe(200)
-    const payload = (await res.json()) as Record<string, unknown>
+    const payload = await postConnect(actor, { apiKey: "lin_live_key" })
     expect(payload.connected).toBe(true)
     expect(payload.viewerName).toBe("Ada")
 
@@ -201,10 +201,10 @@ describe("Linear integration", () => {
   it("rejects a bad key with a 400", async () => {
     const actor = await signUpAndOrg()
     setLinearFetchForTest(async () => new Response("unauthorized", { status: 401 }))
-    const res = await postConnect(actor, { apiKey: "lin_bad" })
-    expect(res.status).toBe(400)
-    const payload = (await res.json()) as { error?: string }
-    expect(payload.error).toBe("INVALID_API_KEY")
+    await expect(postConnect(actor, { apiKey: "lin_bad" })).rejects.toMatchObject({
+      code: "INVALID_API_KEY",
+      status: 400,
+    })
   })
 
   it("status reports the connected viewer shape with a webhook url", async () => {
@@ -218,10 +218,7 @@ describe("Linear integration", () => {
       viewerId: "usr_9",
       viewerName: "Grace",
     })
-    const res = await linearStatus(
-      new Request("http://localhost/api/integrations/linear/status", { headers: actor.headers }),
-    )
-    const payload = (await res.json()) as Record<string, unknown>
+    const payload = await rpc(actor, (c) => c.getLinearStatus({}))
     expect(payload.configured).toBe(true)
     expect(payload.connected).toBe(true)
     expect(payload.viewerName).toBe("Grace")

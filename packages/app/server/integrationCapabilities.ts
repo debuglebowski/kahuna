@@ -106,17 +106,18 @@ export const writeCapabilityOverrides = async (
 }
 
 /** What the settings UI needs to render the toggles generically. */
-export const capabilityCatalog = () =>
-  Object.fromEntries(
-    CAPABILITY_INTEGRATIONS.map((key) => [
-      key,
-      INTEGRATION_CAPABILITIES[key].map((c) => ({
-        id: c.id,
-        label: c.label,
-        description: c.description,
-        sensitive: c.sensitive,
-        defaultEnabled: c.defaultEnabled,
-        implies: c.implies ?? [],
-      })),
-    ]),
-  )
+export const capabilityCatalog = () => {
+  const describe = (key: CapabilityIntegration) =>
+    INTEGRATION_CAPABILITIES[key].map((c) => ({
+      id: c.id,
+      label: c.label,
+      description: c.description,
+      sensitive: c.sensitive,
+      defaultEnabled: c.defaultEnabled,
+      implies: c.implies ?? [],
+    }))
+  return Object.fromEntries(CAPABILITY_INTEGRATIONS.map((key) => [key, describe(key)])) as Record<
+    CapabilityIntegration,
+    ReturnType<typeof describe>
+  >
+}

@@ -61,6 +61,8 @@ export const KEY = {
   activity: (subjectId: string) => `activity:${subjectId}`,
   /** Global "My Tasks" view (cross-record). */
   tasksGlobal: "tasks:global",
+  /** Records of other concepts shown in the task list (record edits + concept config). */
+  taskRecords: "taskRecords",
   /** Files panel for a record. */
   files: (subjectId: string) => `files:${subjectId}`,
   /** Dashboard Files widgets (any scope) — one shared nudge key. */
@@ -96,6 +98,7 @@ export const routeEnvelope = (env: LiveEnvelope, mounted: ReadonlyArray<string>)
 
   if (env.kind === "concept" || env.kind === "field") {
     candidates.add(KEY.concepts)
+    candidates.add(KEY.taskRecords)
   } else if (env.kind === "relation") {
     // A relation change can affect any open detail page (connected record versions).
     for (const k of details) candidates.add(k)
@@ -140,6 +143,8 @@ export const routeEnvelope = (env: LiveEnvelope, mounted: ReadonlyArray<string>)
     // new version changes which record version id that is, so the resolution itself has
     // to re-run, not just the detail it points at.
     if (env.conceptId) candidates.add(KEY.singleRecord(env.conceptId))
+    // Any record may be one shown in someone's task list (assigned / done / due).
+    candidates.add(KEY.taskRecords)
     // A record version edit also surfaces in its record's activity feed.
     for (const k of byPrefix("activity:")) candidates.add(k)
     // An `AutomationRan` rides the acted-on RECORD's stream (so the record's feed

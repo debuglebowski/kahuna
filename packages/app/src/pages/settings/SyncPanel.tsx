@@ -1,6 +1,7 @@
 import { useInfiniteQuery, useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
 import {
   ArrowRight,
+  Eraser,
   Eye,
   Link2,
   ListChecks,
@@ -16,7 +17,9 @@ import { Label } from "@/components/ui/label"
 import {
   Select,
   SelectContent,
+  SelectGroup,
   SelectItem,
+  SelectLabel,
   SelectTrigger,
   SelectValue,
 } from "@/components/ui/select"
@@ -26,6 +29,7 @@ import {
   Button,
   Card,
   CardHeader,
+  ConfirmDialog,
   Field,
   FilterInput,
   Spinner,
@@ -75,7 +79,8 @@ export function SyncPanel({ connector }: { connector: (id: string) => boolean })
   const bindings = useQuery({
     queryKey: KEYS.bindings,
     queryFn: api.listSyncBindings,
-    refetchInterval: 15_000,
+    // A reset finishes in the background: follow it closely.
+    refetchInterval: (q) => (q.state.data?.some((b) => b.resetting) ? 2_000 : 15_000),
   })
   if (bindings.isPending || bindings.error) return null
   const mine = bindings.data.filter((b) => connector(b.connector))
@@ -111,6 +116,7 @@ function ObjectCard({ binding: b, admin }: { binding: SyncBinding; admin: boolea
     mutationFn: (on: boolean) => api.setSyncEnabled(b.id, on),
     onSuccess: refresh,
   })
+  const [confirmReset, setConfirmReset] = useState(false)
   const [tab, setTab] = useState("fields")
   // Enabling with unsaved Fields would import into the last SAVED target.
   const [fieldsDirty, setFieldsDirty] = useState(false)
@@ -127,7 +133,13 @@ function ObjectCard({ binding: b, admin }: { binding: SyncBinding; admin: boolea
             {b.conceptName && (
               <span className="font-normal text-muted-foreground">→ {b.conceptName}</span>
             )}
-            {b.enabled ? <Badge tone="green">On</Badge> : <Badge tone="gray">Off</Badge>}
+            {b.resetting ? (
+              <Badge tone="amber">Resetting</Badge>
+            ) : b.enabled ? (
+              <Badge tone="green">On</Badge>
+            ) : (
+              <Badge tone="gray">Off</Badge>
+            )}
             {b.pendingRecords > 0 && <Badge tone="blue">{b.pendingRecords} pending</Badge>}
             {b.openConflicts > 0 && <Badge tone="amber">{b.openConflicts} conflicts</Badge>}
             {b.lastError && <Badge tone="red">Error</Badge>}
@@ -152,7 +164,17 @@ function ObjectCard({ binding: b, admin }: { binding: SyncBinding; admin: boolea
             ) : (
               <Badge tone="gray">One-way</Badge>
             )}
-            {b.enabled ? (
+            <Button
+              variant="outline"
+              size="sm"
+              onClick={() => setConfirmReset(true)}
+              disabled={b.resetting}
+              title="Switch off and delete everything this imported"
+            >
+              <Eraser className="size-4" />
+              Reset
+            </Button>
+            {b.resetting ? null : b.enabled ? (
               <>
                 <Button
                   variant="outline"
@@ -189,11 +211,13 @@ function ObjectCard({ binding: b, admin }: { binding: SyncBinding; admin: boolea
       />
       <div className="space-y-4 px-6 py-4">
         <div className="text-xs text-muted-foreground">
-          {b.enabled
-            ? `Synced ${ago(b.lastSyncAt)} · full ${ago(b.lastFullSyncAt)}`
-            : b.lastSyncAt
-              ? `Paused — records already imported stay, nothing is updated. Last synced ${ago(b.lastSyncAt)}.`
-              : "Off — nothing is imported yet. Choose Fields and Records, preview, then enable sync."}
+          {b.resetting
+            ? "Resetting — deleting imported records. Setup is locked until it finishes."
+            : b.enabled
+              ? `Synced ${ago(b.lastSyncAt)} · full ${ago(b.lastFullSyncAt)}`
+              : b.lastSyncAt
+                ? `Paused — records already imported stay, nothing is updated. Last synced ${ago(b.lastSyncAt)}.`
+                : "Off — nothing is imported yet. Choose Fields and Records, preview, then enable sync."}
         </div>
         {b.lastError && <div className="text-xs text-destructive">{b.lastError}</div>}
         {error && <p className="text-sm text-destructive">{setupError(error)}</p>}
@@ -214,7 +238,69 @@ function ObjectCard({ binding: b, admin }: { binding: SyncBinding; admin: boolea
           </TabsContent>
         </Tabs>
       </div>
+      {confirmReset && (
+        <ResetDialog binding={b} onDone={refresh} onClose={() => setConfirmReset(false)} />
+      )}
     </Card>
+  )
+}
+
+/** Confirm a reset with what it will actually delete. */
+function ResetDialog({
+  binding: b,
+  onDone,
+  onClose,
+}: {
+  binding: SyncBinding
+  onDone: () => void
+  onClose: () => void
+}) {
+  const preview = useQuery({
+    queryKey: ["sync", "reset", b.id],
+    queryFn: () => api.getSyncReset(b.id),
+    staleTime: 0,
+  })
+  const reset = useMutation({
+    mutationFn: () => api.resetSync(b.id),
+    onSuccess: () => {
+      onDone()
+      onClose()
+    },
+  })
+  const n = preview.data
+  const plural = (count: number) => `${count} record${count === 1 ? "" : "s"}`
+  return (
+    <ConfirmDialog
+      title={`Reset ${objectName(b.objectType)} sync?`}
+      message={
+        preview.isPending ? (
+          <Spinner />
+        ) : !n ? (
+          "Sync will be switched off and everything it imported deleted."
+        ) : (
+          <div className="space-y-2">
+            <p>
+              Sync is switched off and{" "}
+              <strong className="text-foreground">{plural(n.purge)}</strong> it imported{" "}
+              {n.purge === 1 ? "is" : "are"} permanently deleted. Fields and Records settings stay,
+              so enabling again imports afresh.
+            </p>
+            {n.keep > 0 && (
+              <p>
+                {plural(n.keep)} that existed before (or another sync still uses) stay, unlinked.
+              </p>
+            )}
+            <p>Records that other records still reference are kept too.</p>
+          </div>
+        )
+      }
+      confirmLabel={n ? `Delete ${plural(n.purge)}` : "Reset"}
+      confirmVariant="danger"
+      pending={reset.isPending}
+      error={setupError(reset.error ?? preview.error)}
+      onConfirm={() => reset.mutate()}
+      onCancel={onClose}
+    />
   )
 }
 
@@ -226,6 +312,7 @@ const SETUP_ERRORS: Record<string, string> = {
   SYNC_RUNNING: "A sync is running right now. Try again in a moment.",
   NOT_CONNECTED: "The integration is not connected.",
   NOT_ENABLED: "Enable sync first.",
+  RESETTING: "A reset is still deleting imported records. Try again once it finishes.",
   FORBIDDEN: "Only an admin can import into one of the org's concepts.",
   BROWSE_UNSUPPORTED: "This integration can't list its records.",
   TOO_MANY: "Too many at once. Pick fewer.",
@@ -239,11 +326,11 @@ const SETUP_ERRORS: Record<string, string> = {
 
 const setupError = (e: unknown): string | null => {
   if (!e) return null
-  const { code, detail } = e as { code?: string; detail?: unknown }
-  const text = (code && SETUP_ERRORS[code]) ?? (e as Error).message
-  return Array.isArray(detail) && code === "REQUIRED_FIELD_UNMAPPED"
-    ? `${text}: ${detail.join(", ")}.`
-    : text
+  // An RpcError: the code picks the sentence; `message` carries the detail
+  // (the unmapped required fields, for REQUIRED_FIELD_UNMAPPED).
+  const { code, message } = e as { code?: string; message?: string }
+  const text = (code && SETUP_ERRORS[code]) ?? message ?? "Something went wrong"
+  return code === "REQUIRED_FIELD_UNMAPPED" && message ? `${text}: ${message}.` : text
 }
 
 function MappingSection({
@@ -357,14 +444,22 @@ function MappingForm({
             <SelectValue />
           </SelectTrigger>
           <SelectContent>
-            <SelectItem value={DEFAULT}>
-              {view.defaultConceptName} (new, managed by {view.connectorLabel})
-            </SelectItem>
-            {view.concepts.map((c) => (
-              <SelectItem key={c.id} value={c.id}>
-                {c.name}
-              </SelectItem>
-            ))}
+            {/* The connector's own concept vs. the org's — the two behave differently
+                (managed + every property, vs. yours + only what you map). */}
+            <SelectGroup>
+              <SelectLabel>Managed by {view.connectorLabel}</SelectLabel>
+              <SelectItem value={DEFAULT}>{view.defaultConceptName}</SelectItem>
+            </SelectGroup>
+            {view.concepts.length > 0 && (
+              <SelectGroup className="mt-2">
+                <SelectLabel>Your concepts</SelectLabel>
+                {view.concepts.map((c) => (
+                  <SelectItem key={c.id} value={c.id}>
+                    {c.name}
+                  </SelectItem>
+                ))}
+              </SelectGroup>
+            )}
           </SelectContent>
         </Select>
       </Field>

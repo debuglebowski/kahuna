@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from "node:crypto"
+import type { ClayStatus } from "@kahunalabs/contract"
 import { and, eq } from "drizzle-orm"
 import { clayAuditLog, clayConnection, clayJob, clayNotification } from "#db"
 import type { OrgScope } from "#engine"
@@ -7,6 +8,7 @@ import { type AuditEntry, writeAuditLog } from "./integrations/audit"
 import { decryptToken, encryptToken, secretMatches } from "./integrations/crypto"
 import { connectorFailure, publicConnectorError } from "./integrations/errors"
 import { sleepBeforeRetry } from "./integrations/http"
+import { IntegrationRefused } from "./integrations/refused"
 import { connectionForOrgIn } from "./integrations/rows"
 import { guardedFetch } from "./integrations/url-guard"
 import { resolvePolicy, runEngine, sessionScope, systemScope } from "./runtime"
@@ -129,40 +131,41 @@ const callbackUrlFor = (connectionId: string): string => {
 
 // ── connect / disconnect / status ──────────────────────────────────────────────
 
-export async function connectClay(req: Request) {
-  // Admin-only: the webhook URL is where org records get POSTed, and the
-  // callback secret is what authenticates data coming back in.
-  const org = await resolveAdmin(req)
-  if (!org.ok) return json({ error: org.code }, org.status)
-  const body = (await req.json().catch(() => null)) as {
-    tableWebhookUrl?: string
-    apiKey?: string
-    newRowConceptId?: string
-    newRowMapping?: Record<string, string>
-  } | null
-  const tableWebhookUrl = body?.tableWebhookUrl?.trim()
-  if (!tableWebhookUrl) return json({ error: "TABLE_WEBHOOK_URL_REQUIRED" }, 400)
+/** Connect the org's Clay table. Admin (the RPC gate): the webhook URL is where
+ *  org records get POSTed, and the callback secret authenticates what returns. */
+export async function connectClay(
+  orgId: string,
+  actor: string,
+  input: {
+    readonly tableWebhookUrl: string
+    readonly apiKey?: string | null
+    readonly newRowConceptId?: string | null
+    readonly newRowMapping?: Readonly<Record<string, string>>
+  },
+): Promise<ClayStatus> {
+  const tableWebhookUrl = input.tableWebhookUrl.trim()
+  if (!tableWebhookUrl) throw new IntegrationRefused("TABLE_WEBHOOK_URL_REQUIRED", 400)
   try {
     const u = new URL(tableWebhookUrl)
     if (u.protocol !== "https:" && u.protocol !== "http:")
-      return json({ error: "INVALID_WEBHOOK_URL" }, 400)
+      throw new IntegrationRefused("INVALID_WEBHOOK_URL", 400)
   } catch {
-    return json({ error: "INVALID_WEBHOOK_URL" }, 400)
+    throw new IntegrationRefused("INVALID_WEBHOOK_URL", 400)
   }
 
-  const existing = await connectionForOrg(org.orgId)
+  const existing = await connectionForOrg(orgId)
   // Reuse an existing callback secret so a reconnect doesn't invalidate the URL
   // already wired into Clay; mint one on first connect.
   const secret = (existing && decryptToken(existing.callbackSecret)) || randomUUID()
+  const apiKey = input.apiKey?.trim()
   const values = {
-    orgId: org.orgId,
-    userId: org.actor,
+    orgId,
+    userId: actor,
     tableWebhookUrl: encryptToken(tableWebhookUrl),
-    apiKey: body?.apiKey?.trim() ? encryptToken(body.apiKey.trim()) : null,
+    apiKey: apiKey ? encryptToken(apiKey) : null,
     callbackSecret: encryptToken(secret),
-    newRowConceptId: body?.newRowConceptId?.trim() || null,
-    newRowMapping:
-      body?.newRowMapping && typeof body.newRowMapping === "object" ? body.newRowMapping : {},
+    newRowConceptId: input.newRowConceptId?.trim() || null,
+    newRowMapping: { ...(input.newRowMapping ?? {}) },
     status: "connected",
     disconnectedAt: null,
     lastError: null,
@@ -175,21 +178,15 @@ export async function connectClay(req: Request) {
         .where(eq(clayConnection.id, existing.id))
         .returning()
     : await db.insert(clayConnection).values(values).returning()
-  if (!connection) return json({ error: "CONNECTION_WRITE_FAILED" }, 500)
-  await audit({
-    orgId: org.orgId,
-    userId: org.actor,
-    connectionId: connection.id,
-    action: "connect",
-  })
-  return statusPayload(req)
+  if (!connection) throw new IntegrationRefused("CONNECTION_WRITE_FAILED", 500)
+  await audit({ orgId, userId: actor, connectionId: connection.id, action: "connect" })
+  return clayStatus(orgId, true)
 }
 
-export async function disconnectClay(req: Request) {
-  const org = await resolveAdmin(req)
-  if (!org.ok) return json({ error: org.code }, org.status)
-  const connection = await connectionForOrg(org.orgId)
-  if (!connection) return json({ ok: true })
+/** Admin (the RPC gate). */
+export async function disconnectClay(orgId: string, actor: string): Promise<void> {
+  const connection = await connectionForOrg(orgId)
+  if (!connection) return
   // Data minimization: drop the encrypted URL/key/secret on disconnect. Jobs are
   // kept (they reference record version ids, not PII) for round-trip history.
   await db
@@ -202,46 +199,48 @@ export async function disconnectClay(req: Request) {
       disconnectedAt: new Date(),
     })
     .where(eq(clayConnection.id, connection.id))
-  await audit({
-    orgId: org.orgId,
-    userId: org.actor,
-    connectionId: connection.id,
-    action: "disconnect",
-  })
-  return json({ ok: true })
+  await audit({ orgId, userId: actor, connectionId: connection.id, action: "disconnect" })
 }
 
-async function statusPayload(req: Request) {
-  const org = await resolveOrg(req)
-  if (!org.ok) return json({ error: org.code }, org.status)
-  const connection = await connectionForOrg(org.orgId)
+const CALLBACK_SECRET_HEADER = "x-clay-secret"
+
+/**
+ * `admin` reveals the callback secret — only to an admin, and only as its own
+ * field: baked into `callbackUrl` every member could read it, and it ended up in
+ * access logs besides. An admin needs it once, to paste into Clay's headers.
+ */
+export async function clayStatus(orgId: string, admin: boolean): Promise<ClayStatus> {
+  const connection = await connectionForOrg(orgId)
   // Clay auth is webhook/key based (no server-side OAuth creds), so it is never
   // "disabled" the way Google is — `configured` is always true.
-  if (connection?.status !== "connected") {
-    return json({ configured: true, connected: false })
-  }
-  // The callback secret is revealed ONLY to an admin, and only as its own field —
-  // it used to be baked into `callbackUrl`, which meant every member could read
-  // it out of the status response and it ended up in access logs besides. An admin
-  // needs it once, to paste into Clay's header config.
-  const isAdmin = (await resolveAdmin(req)).ok
-  return json({
+  if (connection?.status !== "connected")
+    return {
+      configured: true,
+      connected: false,
+      callbackUrl: null,
+      callbackSecretHeader: CALLBACK_SECRET_HEADER,
+      callbackSecret: null,
+      hasTableWebhook: false,
+      hasApiKey: false,
+      newRowConceptId: null,
+      newRowAutoCreate: false,
+      lastValidatedAt: null,
+      lastError: null,
+    }
+  return {
     configured: true,
     connected: true,
     callbackUrl: callbackUrlFor(connection.id),
-    // Paste as `x-clay-secret` in Clay's webhook headers.
-    callbackSecretHeader: "x-clay-secret",
-    callbackSecret: isAdmin ? decryptToken(connection.callbackSecret) : null,
+    callbackSecretHeader: CALLBACK_SECRET_HEADER,
+    callbackSecret: admin ? (decryptToken(connection.callbackSecret) ?? null) : null,
     hasTableWebhook: Boolean(connection.tableWebhookUrl),
     hasApiKey: Boolean(connection.apiKey),
     newRowConceptId: connection.newRowConceptId,
     newRowAutoCreate: Boolean(connection.newRowConceptId),
-    lastValidatedAt: connection.lastValidatedAt,
+    lastValidatedAt: connection.lastValidatedAt?.toISOString() ?? null,
     lastError: connection.lastError,
-  })
+  }
 }
-
-export const clayStatus = (req: Request) => statusPayload(req)
 
 // ── outbound: push a row (enrich) ──────────────────────────────────────────────
 

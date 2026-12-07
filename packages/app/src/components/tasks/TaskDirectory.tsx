@@ -30,13 +30,22 @@ import {
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu"
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover"
-import type { Concept, Label, Task, TaskPriority, TaskStatus, TaskSubjectRef } from "@/lib/api"
+import type {
+  Concept,
+  Label,
+  Task,
+  TaskPriority,
+  TaskRecord,
+  TaskStatus,
+  TaskSubjectRef,
+} from "@/lib/api"
 import { api } from "@/lib/api"
 import { useSession } from "@/lib/auth-client"
 import {
   conceptsCollection,
   KEY,
   taskPrioritiesCollection,
+  taskRecordsCollection,
   taskStatusesCollection,
   tasksGlobalCollection,
   useRegisterCollection,
@@ -79,6 +88,9 @@ const ALL_META: ReadonlyArray<TaskRowMeta> = ["due", "priority", "labels", "assi
  * (board = one column per status, drag to change status) and full width.
  * Display state is internal unless the caller controls it (`display` +
  * `onDisplayChange`) — the page does, to persist it and widen the layout.
+ * `includeRecords` mixes in the caller's open records of concepts that opted
+ * into the task list (`Concept.taskSource`) — read-only rows that link to the
+ * record; list view only (the board's columns are task statuses).
  */
 export function TaskDirectory({
   defaultAssignee = "__all",
@@ -95,6 +107,7 @@ export function TaskDirectory({
   title,
   display: displayProp,
   onDisplayChange,
+  includeRecords = false,
 }: {
   defaultAssignee?: AssigneeScope
   showToolbar?: boolean
@@ -115,6 +128,8 @@ export function TaskDirectory({
   /** Controlled display options (view / grouping / closed / width). */
   display?: TaskDisplay
   onDisplayChange?: (d: TaskDisplay) => void
+  /** Mix in task-list records of other concepts (see above). */
+  includeRecords?: boolean
 }) {
   const { data: session } = useSession()
   const me = session?.user
@@ -126,6 +141,10 @@ export function TaskDirectory({
   useRegisterCollection(KEY.taskPriorities, taskPrioritiesCollection)
   useRegisterCollection(KEY.concepts, conceptsCollection)
   const tasksQ = useLiveQuery((q) => q.from({ t: tasksGlobalCollection }))
+  const recordsQ = useLiveQuery(
+    (q) => (includeRecords ? q.from({ r: taskRecordsCollection }) : undefined),
+    [includeRecords],
+  )
   const statusesQ = useLiveQuery((q) => q.from({ s: taskStatusesCollection }))
   const prioritiesQ = useLiveQuery((q) => q.from({ p: taskPrioritiesCollection }))
   const conceptsQ = useLiveQuery((q) => q.from({ c: conceptsCollection }))
@@ -226,6 +245,28 @@ export function TaskDirectory({
     conceptId,
   ])
 
+  // Records are already the caller's own open ones (server-side), so only the
+  // filters that can still exclude them apply: a specific assignee or status
+  // pick (task-only notions), due, concept and search.
+  const shownRecords = useMemo((): ReadonlyArray<TaskRecord> => {
+    if (!includeRecords) return []
+    if (assignee !== "__all" && assignee !== "__me") return []
+    if (statusIdSet) return []
+    const q = filter.trim().toLowerCase()
+    const now = new Date()
+    return (recordsQ.data ?? []).filter((r) => {
+      if (due !== "any") {
+        if (!r.dueAt) return false
+        const d = daysOverdue(r.dueAt, now)
+        if (due === "overdue" ? d <= 0 : d > 0 || d < -7) return false
+      }
+      if (conceptId && r.conceptId !== conceptId) return false
+      if (q && !r.title.toLowerCase().includes(q) && !r.conceptName.toLowerCase().includes(q))
+        return false
+      return true
+    })
+  }, [includeRecords, recordsQ.data, assignee, statusIdSet, filter, due, conceptId])
+
   const groups = useMemo(
     () =>
       groupTasksBy(
@@ -235,8 +276,9 @@ export function TaskDirectory({
         new Date(),
         statuses,
         priorities,
+        shownRecords,
       ),
-    [shown, variant, display.groupBy, isDone, isCancelled, statuses, priorities],
+    [shown, variant, display.groupBy, isDone, isCancelled, statuses, priorities, shownRecords],
   )
 
   // Pickers drop deactivated members (the directory still badges them).
@@ -280,6 +322,7 @@ export function TaskDirectory({
         checklist ? "space-y-1" : fill ? "flex h-full min-h-0 flex-col gap-4" : "space-y-4"
       }
     >
+      {includeRecords && <RegisterTaskRecords />}
       {showToolbar && !checklist && (
         <TaskToolbar
           filter={filter}
@@ -323,7 +366,7 @@ export function TaskDirectory({
         ) : (
           <div className="flex min-h-[160px] items-center justify-center rounded-xl border border-dashed p-8">
             <p className="text-sm text-muted-foreground">
-              {(tasksQ.data ?? []).length === 0
+              {(tasksQ.data ?? []).length + (recordsQ.data ?? []).length === 0
                 ? showComposer
                   ? "No tasks yet — use Add task, or add one from any record's Tasks panel."
                   : "No tasks yet — add one from any record's Tasks panel."
@@ -355,7 +398,7 @@ export function TaskDirectory({
                   {collapsed.has(g.key) ? <ChevronRight size={14} /> : <ChevronDown size={14} />}
                   {g.title}
                   <span className={g.tone === "overdue" ? "" : "text-muted-foreground"}>
-                    {g.tasks.length}
+                    {g.tasks.length + g.records.length}
                   </span>
                 </button>
               )}
@@ -394,6 +437,9 @@ export function TaskDirectory({
                       onEdit={() => setEditing(t)}
                     />
                   ))}
+                  {g.records.map((r) => (
+                    <RecordTaskRow key={r.recordId} record={r} group={g} meta={meta} />
+                  ))}
                 </div>
               )}
             </section>
@@ -427,6 +473,65 @@ export function TaskDirectory({
           onSaved={refetch}
         />
       )}
+    </div>
+  )
+}
+
+/** Live-refetch registration for the task-list records — mounted only when the
+ *  directory shows them, so other task lists don't refetch on record events. */
+function RegisterTaskRecords() {
+  useRegisterCollection(KEY.taskRecords, taskRecordsCollection)
+  return null
+}
+
+/**
+ * A record of a task-list concept (e.g. a Linear ticket assigned to me). Read
+ * only here — status and due live on the record; the title opens it.
+ */
+function RecordTaskRow({
+  record,
+  group,
+  meta,
+}: {
+  record: TaskRecord
+  group: TaskGroup
+  meta: ReadonlySet<TaskRowMeta>
+}) {
+  const href = recordHref(record.recordVersionId)
+  return (
+    <div className="group flex h-9 items-center gap-2.5 px-3 hover:bg-accent/40">
+      <span className="flex size-4 shrink-0 items-center justify-center text-muted-foreground">
+        <ConceptIcon value={record.conceptIcon || "lucide:CircleDot"} size={14} />
+      </span>
+      <Link to={href} className="min-w-0 truncate text-sm text-foreground hover:underline">
+        {record.title}
+      </Link>
+      {record.status && (
+        <span className="shrink-0 rounded-sm bg-muted px-1.5 py-0.5 text-xs text-muted-foreground">
+          {record.status}
+        </span>
+      )}
+      <span className="ml-auto flex shrink-0 items-center gap-2.5">
+        <Link
+          to={href}
+          className="max-w-44 truncate text-xs text-muted-foreground hover:text-foreground"
+        >
+          {record.conceptName}
+        </Link>
+        {meta.has("due") && record.dueAt && (
+          <span
+            className={`text-xs ${
+              group.key === "overdue" || isOverdue(record.dueAt)
+                ? "font-medium text-destructive"
+                : "text-muted-foreground"
+            }`}
+          >
+            {group.key === "overdue"
+              ? `${daysOverdue(record.dueAt, new Date())}d`
+              : shortDate(record.dueAt)}
+          </span>
+        )}
+      </span>
     </div>
   )
 }

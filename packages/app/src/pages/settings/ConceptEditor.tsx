@@ -76,6 +76,7 @@ import { showValue } from "../../lib/utils"
 import { RecordForm } from "../RecordForm"
 import { FieldForm, type FieldFormValue, fieldKindLabel } from "./FieldForm"
 import { DangerZone } from "./parts"
+import { TaskListSection } from "./TaskListSection"
 
 /** Map engine errors to a short message for the concept dialogs. */
 export function msgOf(e: unknown): string {
@@ -942,6 +943,8 @@ export function ConceptEditor({
                   )}
                 </div>
               )}
+
+              <TaskListSection concept={concept} fields={liveFields} admin={admin} />
 
               <div className="space-y-3 border-t border-border pt-4">
                 <span className="block text-sm leading-none font-medium text-foreground">

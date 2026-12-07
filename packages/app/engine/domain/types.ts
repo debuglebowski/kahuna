@@ -82,6 +82,22 @@ export type RecordState = Record<string, unknown>
 /** Synthetic `RecordState` key holding a record version's own label ids. */
 export const LABELS_KEY = "__labels"
 
+/** A concept's records shown in the task list: each record assigned (via a
+ *  `user` field) to a member appears in that member's task list until its status
+ *  reaches one of `closedValues`. All ids are field ids of the same concept. */
+export interface TaskSource {
+  /** Off is explicit: it keeps a connector from re-applying its default. */
+  readonly enabled: boolean
+  /** A `user` field. */
+  readonly assigneeFieldId: Id
+  /** An `enum` field; null = every assigned record counts as open. */
+  readonly statusFieldId: Id | null
+  /** Values of the status field that mean done — those records drop out. */
+  readonly closedValues: ReadonlyArray<string>
+  /** A `date` field; null = undated. */
+  readonly dueFieldId: Id | null
+}
+
 export interface Concept {
   readonly id: Id
   readonly orgId: OrgId
@@ -141,6 +157,8 @@ export interface Concept {
    *  for an unconfigured concept (then the fallback applies). Integration-set and
    *  UI-locked on a managed concept. */
   readonly titleFieldId: Id | null
+  /** Opt-in "show in the task list" (see {@link TaskSource}); null = never configured. */
+  readonly taskSource: TaskSource | null
   readonly createdAt: Date
   /** Archive marker (mirrors `Field`/`Label`/`Record version`): non-null = archived
    *  (hidden from the live list but restorable). A true delete removes the row. */

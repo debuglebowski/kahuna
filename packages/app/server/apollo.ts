@@ -1,3 +1,4 @@
+import type { ApolloStatus } from "@kahunalabs/contract"
 import { and, eq, gt } from "drizzle-orm"
 import { apolloAuditLog, apolloConnection, apolloEnrichmentCache } from "#db"
 import type { OrgScope } from "#engine"
@@ -7,6 +8,7 @@ import { type AuditEntry, writeAuditLog } from "./integrations/audit"
 import { decryptToken, encryptToken } from "./integrations/crypto"
 import { connectorFailure } from "./integrations/errors"
 import { sleepBeforeRetry } from "./integrations/http"
+import { IntegrationRefused } from "./integrations/refused"
 import { connectionForOrgIn } from "./integrations/rows"
 import { resolvePolicy, runEngine, sessionScope } from "./runtime"
 import { resolveAdmin, resolveOrg } from "./session"
@@ -402,28 +404,29 @@ async function validateKey(ctx: RequestCtx): Promise<void> {
   if (data && data.is_logged_in === false) throw new Error("Apollo health reports not logged in")
 }
 
-export async function connectApollo(req: Request) {
-  // Admin-only: org-wide enrichment key (and the billing it draws on).
-  const org = await resolveAdmin(req)
-  if (!org.ok) return json({ error: org.code }, org.status)
-  const body = (await req.json().catch(() => null)) as { apiKey?: string } | null
-  const apiKey = body?.apiKey?.trim()
-  if (!apiKey) return json({ error: "API_KEY_REQUIRED" }, 400)
-
+/** Connect the org's Apollo. Admin (the RPC gate): an org-wide key, and the
+ *  billing it draws on. */
+export async function connectApollo(
+  orgId: string,
+  actor: string,
+  input: { readonly apiKey: string },
+): Promise<ApolloStatus> {
+  const apiKey = input.apiKey.trim()
+  if (!apiKey) throw new IntegrationRefused("API_KEY_REQUIRED", 400)
   try {
     await validateKey({ base: apiBase(), apiKey })
   } catch (error) {
-    // Bad key / unreachable host → surface as an auth failure, not a 500.
-    return json(
-      { error: "INVALID_API_KEY", detail: connectorFailure("apollo", "connect", error) },
+    // Bad key / unreachable host → an auth failure, not a 500.
+    throw new IntegrationRefused(
+      "INVALID_API_KEY",
       400,
+      connectorFailure("apollo", "connect", error),
     )
   }
-
-  const existing = await connectionForOrg(org.orgId)
+  const existing = await connectionForOrg(orgId)
   const values = {
-    orgId: org.orgId,
-    userId: org.actor,
+    orgId,
+    userId: actor,
     apiKey: encryptToken(apiKey),
     status: "connected",
     disconnectedAt: null,
@@ -437,56 +440,37 @@ export async function connectApollo(req: Request) {
         .where(eq(apolloConnection.id, existing.id))
         .returning()
     : await db.insert(apolloConnection).values(values).returning()
-  if (!connection) return json({ error: "CONNECTION_WRITE_FAILED" }, 500)
-  await audit({
-    orgId: org.orgId,
-    userId: org.actor,
-    connectionId: connection.id,
-    action: "connect",
-  })
-  return statusPayload(req)
+  if (!connection) throw new IntegrationRefused("CONNECTION_WRITE_FAILED", 500)
+  await audit({ orgId, userId: actor, connectionId: connection.id, action: "connect" })
+  return apolloStatus(orgId)
 }
 
-export async function disconnectApollo(req: Request) {
-  // Admin-only — and this one also DROPS the org's cached enrichment PII below.
-  const org = await resolveAdmin(req)
-  if (!org.ok) return json({ error: org.code }, org.status)
-  const connection = await connectionForOrg(org.orgId)
-  if (!connection) return json({ ok: true })
+/** Admin (the RPC gate) — and it also DROPS the org's cached enrichment PII. */
+export async function disconnectApollo(orgId: string, actor: string): Promise<void> {
+  const connection = await connectionForOrg(orgId)
+  if (!connection) return
   await db
     .update(apolloConnection)
     .set({ status: "disconnected", apiKey: null, disconnectedAt: new Date() })
     .where(eq(apolloConnection.id, connection.id))
   // Data minimization: drop cached enrichment PII for this org on disconnect.
-  await db.delete(apolloEnrichmentCache).where(eq(apolloEnrichmentCache.orgId, org.orgId))
-  await audit({
-    orgId: org.orgId,
-    userId: org.actor,
-    connectionId: connection.id,
-    action: "disconnect",
-  })
-  return json({ ok: true })
+  await db.delete(apolloEnrichmentCache).where(eq(apolloEnrichmentCache.orgId, orgId))
+  await audit({ orgId, userId: actor, connectionId: connection.id, action: "disconnect" })
 }
 
-async function statusPayload(req: Request) {
-  const org = await resolveOrg(req)
-  if (!org.ok) return json({ error: org.code }, org.status)
-  const connection = await connectionForOrg(org.orgId)
+export async function apolloStatus(orgId: string): Promise<ApolloStatus> {
+  const connection = await connectionForOrg(orgId)
   // Apollo auth is a per-org key (no server-side OAuth creds), so it is never
   // "disabled" the way Google is — `configured` is always true.
-  if (connection?.status !== "connected") {
-    return json({ configured: true, connected: false, enrichmentFields: APOLLO_ENRICHMENT_FIELDS })
-  }
-  return json({
+  const connected = connection?.status === "connected"
+  return {
     configured: true,
-    connected: true,
-    lastValidatedAt: connection.lastValidatedAt,
-    lastError: connection.lastError,
+    connected,
+    lastValidatedAt: connected ? (connection.lastValidatedAt?.toISOString() ?? null) : null,
+    lastError: connected ? connection.lastError : null,
     enrichmentFields: APOLLO_ENRICHMENT_FIELDS,
-  })
+  }
 }
-
-export const apolloStatus = (req: Request) => statusPayload(req)
 
 // ── routes: enrich / search / import ──────────────────────────────────────────
 

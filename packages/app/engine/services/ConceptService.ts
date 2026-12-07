@@ -1,12 +1,13 @@
 import { PgClient } from "@effect/sql-pg"
 import { Context, Effect, Layer } from "effect"
-import type { ApprovalPolicy, EditReach, RecordViewLayout } from "../domain/types"
+import type { ApprovalPolicy, EditReach, RecordViewLayout, TaskSource } from "../domain/types"
 import { scopeCanReadConcept } from "../domain/visibility"
 import {
   ConceptInUse,
   ConceptNameConflict,
   ConceptNotFound,
   FieldNotFound,
+  FieldValidationError,
   LabelNotFound,
   VersioningInUse,
 } from "../errors"
@@ -344,6 +345,66 @@ export class ConceptService extends Context.Service<ConceptService>()("engine/Co
         }),
       )
 
+    /** Set (or clear with null) whether this concept's records show in the task
+     *  list, and through which fields. Validates every field is a LIVE field of
+     *  this concept of the right kind (assignee: single `user`; status: `enum`,
+     *  `closedValues` among its options; due: `date`). Presentational → no event. */
+    const setTaskSource = (id: string, source: TaskSource | null) =>
+      sql.withTransaction(
+        Effect.gen(function* () {
+          const { orgId } = yield* OrgContext
+          yield* getById(id)
+          if (source) {
+            const fieldOf = (fieldId: string) =>
+              Effect.gen(function* () {
+                const f = yield* sql<{ readonly kind: string; readonly config: unknown }>`
+                  SELECT kind, config FROM fields
+                  WHERE org_id = ${orgId} AND concept_id = ${id} AND id = ${fieldId}
+                    AND archived_at IS NULL LIMIT 1`
+                if (!f[0]) return yield* Effect.fail(new FieldNotFound({ fieldId }))
+                return { kind: f[0].kind, config: (f[0].config ?? {}) as Record<string, unknown> }
+              })
+            const invalid = (field: string, message: string) =>
+              Effect.fail(new FieldValidationError({ field, message }))
+            const assignee = yield* fieldOf(source.assigneeFieldId)
+            if (assignee.kind !== "user" || assignee.config.multiple === true)
+              return yield* invalid("assigneeFieldId", "the assignee must be a single member field")
+            if (source.statusFieldId) {
+              const status = yield* fieldOf(source.statusFieldId)
+              if (status.kind !== "enum")
+                return yield* invalid("statusFieldId", "the status must be a choice field")
+              const options = Array.isArray(status.config.options)
+                ? (status.config.options as ReadonlyArray<unknown>)
+                : []
+              const unknown = source.closedValues.find((v) => !options.includes(v))
+              if (unknown !== undefined)
+                return yield* invalid("closedValues", `"${unknown}" is not a status option`)
+            } else if (source.closedValues.length > 0)
+              return yield* invalid("closedValues", "done values need a status field")
+            if (source.dueFieldId) {
+              const due = yield* fieldOf(source.dueFieldId)
+              if (due.kind !== "date")
+                return yield* invalid("dueFieldId", "the due date must be a date field")
+            }
+          }
+          const value = source
+            ? sql.json({
+                enabled: source.enabled,
+                assigneeFieldId: source.assigneeFieldId,
+                statusFieldId: source.statusFieldId,
+                closedValues: [...new Set(source.closedValues)],
+                dueFieldId: source.dueFieldId,
+              })
+            : null
+          const rows = yield* sql<ConceptRow>`
+            UPDATE concepts SET task_source = ${value}
+            WHERE org_id = ${orgId} AND id = ${id} RETURNING *`
+          const row = rows[0]
+          if (!row) return yield* Effect.fail(new ConceptNotFound({ concept: id }))
+          return toConcept(row)
+        }),
+      )
+
     /** Flip the "single record" flag. NARROW BY DESIGN: it only writes the column
      *  and appends the event. The invariant it implies — that the one record
      *  always EXISTS — is not enforceable here, because creating a record needs
@@ -486,6 +547,7 @@ export class ConceptService extends Context.Service<ConceptService>()("engine/Co
       update,
       setRecordView,
       setTitleField,
+      setTaskSource,
       setSingleRecord,
       archive,
       restore,

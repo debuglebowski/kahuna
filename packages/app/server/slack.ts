@@ -1,4 +1,5 @@
 import { createHash, createHmac, randomUUID, timingSafeEqual } from "node:crypto"
+import type { SlackStatus } from "@kahunalabs/contract"
 import { and, eq } from "drizzle-orm"
 import {
   slackAuditLog,
@@ -17,6 +18,7 @@ import { decryptToken, encryptToken } from "./integrations/crypto"
 import { connectorFailure, logConnectorError, publicConnectorError } from "./integrations/errors"
 import { sleepBeforeRetry } from "./integrations/http"
 import { redirect, safeReturnTo } from "./integrations/oauth"
+import { IntegrationRefused } from "./integrations/refused"
 import { connectionForOrgIn } from "./integrations/rows"
 import { oauthRejected, webhookRejected } from "./securityLog"
 import { resolveAdmin, resolveOrg } from "./session"
@@ -86,11 +88,15 @@ const config = () => ({
     : DEFAULT_SCOPES,
 })
 
+/** The OAuth creds a connect needs; refused (not thrown) when absent. */
 const requireConfig = () => {
   const c = config()
-  if (!c.clientId || !c.clientSecret) {
-    throw new Error("SLACK_CLIENT_ID and SLACK_CLIENT_SECRET are required")
-  }
+  if (!c.clientId || !c.clientSecret)
+    throw new IntegrationRefused(
+      "NOT_CONFIGURED",
+      409,
+      "SLACK_CLIENT_ID and SLACK_CLIENT_SECRET are not set on the server",
+    )
   return c
 }
 
@@ -430,20 +436,22 @@ export function verifySlackSignature(req: Request, rawBody: string, now = Date.n
 
 // ── connect / callback / disconnect / status ──────────────────────────────────
 
-export async function handleSlackConnect(req: Request) {
-  // Admin-only: this is the workspace-level BOT install. `handleSlackUserConnect`
-  // below deliberately stays member-open (own identity, own token).
-  const org = await resolveAdmin(req)
-  if (!org.ok) return json({ error: org.code }, org.status)
+/**
+ * Start the workspace-level BOT install (admin-gated by the caller). Returns the
+ * consent URL to open in a browser signed in as the same user.
+ */
+export async function startSlackConnect(
+  orgId: string,
+  actor: string,
+  input: { readonly returnTo?: string | null },
+): Promise<{ url: string }> {
   const c = requireConfig()
-  const url = new URL(req.url)
   const state = randomUUID()
-  const returnTo = url.searchParams.get("returnTo") || "/settings/integrations"
   await db.insert(slackOAuthState).values({
     state,
-    orgId: org.orgId,
-    userId: org.actor,
-    returnTo,
+    orgId,
+    userId: actor,
+    returnTo: input.returnTo || "/settings/integrations",
     expiresAt: new Date(Date.now() + 10 * 60_000),
   })
   const authUrl = new URL(SLACK_AUTHORIZE_URL)
@@ -451,7 +459,7 @@ export async function handleSlackConnect(req: Request) {
   authUrl.searchParams.set("scope", c.scopes.join(","))
   authUrl.searchParams.set("redirect_uri", c.redirectUri)
   authUrl.searchParams.set("state", state)
-  return redirect(authUrl.toString())
+  return { url: authUrl.toString() }
 }
 
 /**
@@ -460,28 +468,28 @@ export async function handleSlackConnect(req: Request) {
  * token. Requires the org bot to be installed first (the app must exist in the
  * workspace). Funnels through the SAME `/callback` redirect URI as the install
  * flow; the `kind:'user'` state row is what tells the callback to expect a user
- * token rather than a bot token.
+ * token rather than a bot token. Member-open: own identity, own token.
  */
-export async function handleSlackUserConnect(req: Request) {
-  const org = await resolveOrg(req)
-  if (!org.ok) return json({ error: org.code }, org.status)
+export async function startSlackUserConnect(
+  orgId: string,
+  actor: string,
+  input: { readonly returnTo?: string | null },
+): Promise<{ url: string }> {
   const c = requireConfig()
-  const bot = await connectionForOrg(org.orgId)
-  if (bot?.status !== "connected") return json({ error: "NO_SLACK_CONNECTION" }, 404)
+  const bot = await connectionForOrg(orgId)
+  if (bot?.status !== "connected") throw new IntegrationRefused("NO_SLACK_CONNECTION", 404)
   const userScopes = scopesFor(
     SLACK_USER_CAPABILITIES,
-    await readEnabledCapabilitiesFor(org.orgId, "slack"),
+    await readEnabledCapabilitiesFor(orgId, "slack"),
   )
-  if (userScopes.length === 0) return json({ error: "NO_CAPABILITIES_ENABLED" }, 400)
-  const url = new URL(req.url)
+  if (userScopes.length === 0) throw new IntegrationRefused("NO_CAPABILITIES_ENABLED", 400)
   const state = randomUUID()
-  const returnTo = url.searchParams.get("returnTo") || "/settings/integrations"
   await db.insert(slackOAuthState).values({
     state,
-    orgId: org.orgId,
-    userId: org.actor,
+    orgId,
+    userId: actor,
     kind: "user",
-    returnTo,
+    returnTo: input.returnTo || "/settings/integrations",
     expiresAt: new Date(Date.now() + 10 * 60_000),
   })
   const authUrl = new URL(SLACK_AUTHORIZE_URL)
@@ -489,7 +497,7 @@ export async function handleSlackUserConnect(req: Request) {
   authUrl.searchParams.set("user_scope", userScopes.join(","))
   authUrl.searchParams.set("redirect_uri", c.redirectUri)
   authUrl.searchParams.set("state", state)
-  return redirect(authUrl.toString())
+  return { url: authUrl.toString() }
 }
 
 type OAuthAccessResponse = {
@@ -652,12 +660,10 @@ export async function handleSlackCallback(req: Request) {
   return redirect(safeReturnTo(stored.returnTo))
 }
 
-export async function disconnectSlack(req: Request) {
-  // Admin-only: this cascades to EVERY member's user token (see below).
-  const org = await resolveAdmin(req)
-  if (!org.ok) return json({ error: org.code }, org.status)
-  const connection = await connectionForOrg(org.orgId)
-  if (!connection) return json({ ok: true })
+/** Admin-gated by the caller: cascades to EVERY member's user token. */
+export async function disconnectSlack(orgId: string, actor: string): Promise<void> {
+  const connection = await connectionForOrg(orgId)
+  if (!connection) return
   await db
     .update(slackConnection)
     .set({ status: "disconnected", botToken: null, disconnectedAt: new Date() })
@@ -667,21 +673,14 @@ export async function disconnectSlack(req: Request) {
   await db
     .update(slackUserConnection)
     .set({ status: "disconnected", userToken: null, disconnectedAt: new Date() })
-    .where(eq(slackUserConnection.orgId, org.orgId))
-  await audit({
-    orgId: org.orgId,
-    userId: org.actor,
-    connectionId: connection.id,
-    action: "disconnect",
-  })
-  return json({ ok: true })
+    .where(eq(slackUserConnection.orgId, orgId))
+  await audit({ orgId, userId: actor, connectionId: connection.id, action: "disconnect" })
 }
 
-export async function disconnectSlackUser(req: Request) {
-  const org = await resolveOrg(req)
-  if (!org.ok) return json({ error: org.code }, org.status)
-  const connection = await userConnectionFor(org.orgId, org.actor)
-  if (!connection) return json({ ok: true })
+/** The caller's own user token. */
+export async function disconnectSlackUser(orgId: string, actor: string): Promise<void> {
+  const connection = await userConnectionFor(orgId, actor)
+  if (!connection) return
   // Best-effort revoke at Slack before nulling — a revoked token is dead anyway.
   if (connection.userToken) {
     await slackApiRequest(decryptToken(connection.userToken) ?? "", "auth.revoke").catch(
@@ -692,13 +691,7 @@ export async function disconnectSlackUser(req: Request) {
     .update(slackUserConnection)
     .set({ status: "disconnected", userToken: null, disconnectedAt: new Date() })
     .where(eq(slackUserConnection.id, connection.id))
-  await audit({
-    orgId: org.orgId,
-    userId: org.actor,
-    connectionId: connection.id,
-    action: "user.disconnect",
-  })
-  return json({ ok: true })
+  await audit({ orgId, userId: actor, connectionId: connection.id, action: "user.disconnect" })
 }
 
 const inboundUrlFor = (suffix: string): string | null => {
@@ -707,44 +700,54 @@ const inboundUrlFor = (suffix: string): string | null => {
   return base ? `${base.replace(/\/+$/, "")}${path}` : path
 }
 
-export async function slackStatus(req: Request) {
-  const org = await resolveOrg(req)
-  if (!org.ok) return json({ error: org.code }, org.status)
-  // `configured` reflects server-side OAuth creds + signing secret: without them
-  // the install can't start / inbound requests can't be verified, so the UI
-  // shows the integration as disabled.
+/** The org's bot install + the caller's own user token. `configured` = OAuth
+ *  creds + signing secret are set: without them the install can't start and
+ *  inbound requests can't be verified. */
+export async function slackStatus(orgId: string, actor: string): Promise<SlackStatus> {
   const c = config()
   const configured = Boolean(c.clientId && c.clientSecret && c.signingSecret)
-  const connection = await connectionForOrg(org.orgId)
-  // Per-user token state for the current actor — surfaced regardless of bot state
-  // so the UI can show "Connect my account" once the org bot is connected.
-  const userConn = await userConnectionFor(org.orgId, org.actor)
+  const connection = await connectionForOrg(orgId)
+  // Surfaced regardless of bot state so the UI can offer "Connect my account"
+  // once the org bot is connected.
+  const userConn = await userConnectionFor(orgId, actor)
   const user =
     userConn?.status === "connected"
       ? {
-          connected: true as const,
+          connected: true,
           slackUserId: userConn.slackUserId,
           slackUserName: userConn.slackUserName,
           scopes: splitScopes(userConn.scopes),
         }
-      : { connected: false as const }
-  if (connection?.status !== "connected") {
-    return json({ configured, connected: false, user })
-  }
-  return json({
+      : { connected: false, slackUserId: null, slackUserName: null, scopes: [] }
+  if (connection?.status !== "connected")
+    return {
+      configured,
+      connected: false,
+      teamId: null,
+      teamName: null,
+      botUserId: null,
+      scopes: [],
+      lastSyncAt: null,
+      lastError: null,
+      eventsUrl: null,
+      commandsUrl: null,
+      interactivityUrl: null,
+      user,
+    }
+  return {
     configured,
     connected: true,
     teamId: connection.teamId,
     teamName: connection.teamName,
     botUserId: connection.botUserId,
-    scopes: connection.scopes ? connection.scopes.split(/[\s,]+/).filter(Boolean) : [],
-    lastSyncAt: connection.lastSyncAt,
+    scopes: splitScopes(connection.scopes ?? undefined),
+    lastSyncAt: connection.lastSyncAt?.toISOString() ?? null,
     lastError: connection.lastError,
     eventsUrl: inboundUrlFor("events"),
     commandsUrl: inboundUrlFor("commands"),
     interactivityUrl: inboundUrlFor("interactivity"),
     user,
-  })
+  }
 }
 
 // ── channel cache sync ────────────────────────────────────────────────────────

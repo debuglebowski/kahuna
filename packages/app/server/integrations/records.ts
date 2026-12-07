@@ -48,6 +48,15 @@ export interface ProvisionConceptSpec {
    *  Set as the concept's `titleFieldId` at provision time (overriding the
    *  auto-assigned first field), so e.g. an event shows its Title, not its id. */
   readonly titleFieldKey?: string
+  /** Show the records in their assignee's task list by default (field `key`s).
+   *  Applied only while the concept's task source was never configured — an
+   *  admin's later choice, including off, is never overwritten. */
+  readonly taskSource?: {
+    readonly assigneeKey: string
+    readonly statusKey?: string
+    readonly closedValues?: ReadonlyArray<string>
+    readonly dueKey?: string
+  }
   readonly fields: ReadonlyArray<ProvisionFieldSpec>
 }
 
@@ -119,6 +128,22 @@ export const provisionConcept = (
       // first). Idempotent: re-provision keeps it pinned.
       const titleId = spec.titleFieldKey ? fieldMap[spec.titleFieldKey] : undefined
       if (titleId) yield* concepts.setTitleField(concept.id, titleId)
+      const task = spec.taskSource
+      const assigneeId = task ? fieldMap[task.assigneeKey] : undefined
+      if (task && assigneeId && (yield* concepts.getById(concept.id)).taskSource === null) {
+        const statusId = task.statusKey ? (fieldMap[task.statusKey] ?? null) : null
+        // Best effort: a default that doesn't fit (e.g. an adopted concept whose
+        // status options differ) must never block the sync itself.
+        yield* concepts
+          .setTaskSource(concept.id, {
+            enabled: true,
+            assigneeFieldId: assigneeId,
+            statusFieldId: statusId,
+            closedValues: statusId ? (task.closedValues ?? []) : [],
+            dueFieldId: task.dueKey ? (fieldMap[task.dueKey] ?? null) : null,
+          })
+          .pipe(Effect.catch(() => Effect.void))
+      }
       return { conceptId: concept.id, fieldMap }
     }),
   )

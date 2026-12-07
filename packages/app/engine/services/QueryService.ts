@@ -11,6 +11,9 @@ import { type RecordVersionRow, toRecordVersion } from "./rows"
 export type FindRecordsInput = ConceptRef & {
   /** JSONB containment filter: `state @> where` (keys are field ids). */
   readonly where?: Record<string, unknown>
+  /** Leave out record versions whose `fieldId` holds one of `values` (a missing
+   *  value never matches, so it is kept). */
+  readonly excluding?: { readonly fieldId: string; readonly values: ReadonlyArray<string> }
   /** Restrict to record versions that are the `from` of a `fieldId` relation pointing at `toId`. */
   readonly relatedToTo?: { readonly fieldId: string; readonly toId: string }
   /** Restrict to record versions that are the `to` of a `fieldId` relation coming from `fromId`. */
@@ -58,7 +61,11 @@ export class QueryService extends Context.Service<QueryService>()("engine/QueryS
           : sql``
 
         const liveOnly = input.includeArchived ? sql`` : sql` AND archived_at IS NULL`
-        const whereExtra = input.where ? sql` AND state @> ${sql.json(input.where)}` : sql``
+        const containsExtra = input.where ? sql` AND state @> ${sql.json(input.where)}` : sql``
+        const whereExtra =
+          input.excluding && input.excluding.values.length > 0
+            ? sql`${containsExtra} AND (state->>${input.excluding.fieldId} IS NULL OR NOT (state->>${input.excluding.fieldId} IN ${sql.in(input.excluding.values)}))`
+            : containsExtra
         const relExtra = input.relatedToTo
           ? sql` AND id IN (SELECT from_id FROM relations WHERE org_id = ${orgId} AND field_id = ${input.relatedToTo.fieldId} AND to_id = ${input.relatedToTo.toId} AND archived_at IS NULL)`
           : input.relatedToFrom

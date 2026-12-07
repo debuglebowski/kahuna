@@ -8,6 +8,7 @@ import {
   objectOf,
   PULL_JOB,
   provisionBinding,
+  RESET_JOB,
   SyncFatal,
 } from "./sync"
 
@@ -101,7 +102,7 @@ const accepts = (target: FieldRow, source: SourceField): boolean => {
     const offered = new Set(target.config?.options ?? [])
     return (source.options ?? []).every((o) => offered.has(o))
   }
-  return target.kind === "number" || target.kind === "date"
+  return target.kind === "number" || target.kind === "date" || target.kind === "user"
 }
 
 const load = async (orgId: string, bindingId: string) => {
@@ -279,6 +280,7 @@ export const setBindingEnabled = async (
         fieldMap: {},
         matchKey: null,
       })
+    await assertNotResetting(binding.id)
   } else await assertIdle(binding.id)
   await pool.query(
     `UPDATE integration_binding SET enabled = $2, last_error = NULL, updated_at = now()
@@ -308,6 +310,17 @@ export const assertIdle = async (bindingId: string) => {
     [PULL_JOB, bindingId],
   )
   if ((running.rowCount ?? 0) > 0) throw new MappingInvalid("SYNC_RUNNING")
+  await assertNotResetting(bindingId)
+}
+
+/** A reset still clearing this binding's records owns it until it finishes. */
+export const assertNotResetting = async (bindingId: string) => {
+  const r = await pool.query(
+    `SELECT 1 FROM jobs WHERE kind = $1 AND status IN ('pending', 'running')
+        AND payload->>'bindingId' = $2 LIMIT 1`,
+    [RESET_JOB, bindingId],
+  )
+  if ((r.rowCount ?? 0) > 0) throw new MappingInvalid("RESETTING")
 }
 
 /** Forget which remote object is which record (cascades pending + conflicts). */

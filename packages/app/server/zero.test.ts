@@ -7,9 +7,10 @@ import { browseRemote } from "./integrations/scope"
 import { type Binding, bindingsForConnection, reconcileOnce, runPull } from "./integrations/sync"
 import { runPush, setBindingMode } from "./integrations/twoWay"
 import { createUserDirect } from "./provision"
+import { rpcAs } from "./rpc-test-client"
 import { runEngine, systemScope } from "./runtime"
 import { updateRecord } from "./use-cases"
-import { connectZero, setZeroFetchForTest, zeroConnector } from "./zero"
+import { setZeroFetchForTest, zeroConnector } from "./zero"
 
 /**
  * Zero against an in-memory API that speaks Zero's wire shapes: offset paging,
@@ -126,16 +127,14 @@ const newOrg = async () => {
   return { orgId: org.id, userId, headers }
 }
 
-const connect = (headers: Headers, body: unknown) => {
-  const h = new Headers(headers)
-  h.set("content-type", "application/json")
-  return connectZero(
-    new Request("http://localhost/api/integrations/zero/connect", {
-      method: "POST",
-      headers: h,
-      body: JSON.stringify(body),
-    }),
-  )
+/** `connectZero` over the wire, as the signed-in caller. */
+const connect = async (headers: Headers, input: { apiKey: string; workspaceId?: string }) => {
+  const api = rpcAs(headers.get("cookie") ?? "")
+  try {
+    return await api.call((c) => c.connectZero(input))
+  } finally {
+    await api.dispose()
+  }
 }
 
 /** Live records of a binding, by field key. */
@@ -171,9 +170,10 @@ describe("Zero connector", () => {
 
   const setup = async () => {
     const org = await newOrg()
-    const res = await connect(org.headers, { apiKey: "zk" })
-    expect(res.status).toBe(200)
-    expect(await res.json()).toMatchObject({ connected: true, workspaceName: "Acme WS" })
+    expect(await connect(org.headers, { apiKey: "zk" })).toMatchObject({
+      kind: "connected",
+      status: { connected: true, workspaceName: "Acme WS" },
+    })
     const conn = (await zeroConnector.activeConnections()).find((c) => c.orgId === org.orgId)!
     // Nothing is provisioned or pulled until someone picks a target.
     const unset = await bindingsForConnection("zero", conn.id)
@@ -194,9 +194,10 @@ describe("Zero connector", () => {
 
   it("rejects a bad key; connects, binds all three objects", async () => {
     const org = await newOrg()
-    const bad = await connect(org.headers, { apiKey: "nope" })
-    expect(bad.status).toBe(400)
-    expect(await bad.json()).toMatchObject({ error: "INVALID_API_KEY" })
+    await expect(connect(org.headers, { apiKey: "nope" })).rejects.toMatchObject({
+      code: "INVALID_API_KEY",
+      status: 400,
+    })
     const t = await setup()
     expect([t.company, t.contact, t.deal].every((b) => b?.conceptId)).toBe(true)
   })

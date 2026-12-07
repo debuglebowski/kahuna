@@ -1,7 +1,15 @@
 import { Duration, Effect, Schedule } from "effect"
 import { registerJobHandler } from "../jobs"
 import { AppRuntime } from "../runtime"
-import { FETCH_JOB, fetchJobHandler, PULL_JOB, pullJobHandler, reconcileOnce } from "./sync"
+import { resetJobHandler } from "./reset"
+import {
+  FETCH_JOB,
+  fetchJobHandler,
+  PULL_JOB,
+  pullJobHandler,
+  RESET_JOB,
+  reconcileOnce,
+} from "./sync"
 import { PUSH_JOB, pushJobHandler } from "./twoWay"
 
 /**
@@ -12,6 +20,7 @@ import { PUSH_JOB, pushJobHandler } from "./twoWay"
 registerJobHandler(PULL_JOB, pullJobHandler)
 registerJobHandler(FETCH_JOB, fetchJobHandler)
 registerJobHandler(PUSH_JOB, pushJobHandler)
+registerJobHandler(RESET_JOB, resetJobHandler)
 
 let started = false
 

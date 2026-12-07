@@ -34,6 +34,7 @@ import {
   type SidebarView,
   type Task,
   type TaskPriority,
+  type TaskRecord,
   type TaskStatus,
   type TaskSubjectRef,
 } from "@kahunalabs/contract"
@@ -48,15 +49,38 @@ import {
   OrgContext,
   type OrgScope,
 } from "#engine"
+import { apolloStatus, connectApollo, disconnectApollo } from "./apollo"
 import { auth } from "./auth"
+import { clayStatus, connectClay, disconnectClay } from "./clay"
 import { pool } from "./db"
+import { disconnectGoogle, googleStatus, startGoogleConnect } from "./google"
+import { integrationSettingsState, updateIntegrationSettings } from "./integrationSettings"
+import * as integrations from "./integrations/api"
+import {
+  headVersionId,
+  IntegrationRefused,
+  mappingStatus,
+  type SyncCaller,
+} from "./integrations/api"
+import { MappingInvalid } from "./integrations/mapping"
+import { resyncOrg } from "./integrations/sync"
+import { connectLinear, disconnectLinear, linearStatus } from "./linear"
 import { canConfigure } from "./policy"
+import { connectPosthog, disconnectPosthog, posthogStatus } from "./posthog"
 import { instrumentRpcHandlers } from "./rpcAudit"
 import { rpcProtocolRefusal, stampRpcProtocol } from "./rpcProtocol"
 import { EngineBase, ERROR_MAP, resolvePolicy, sessionScope } from "./runtime"
 import { clientIp, securityEvent } from "./securityLog"
 import { isDeactivated, roleOf } from "./session"
+import {
+  disconnectSlack,
+  disconnectSlackUser,
+  slackStatus,
+  startSlackConnect,
+  startSlackUserConnect,
+} from "./slack"
 import * as uc from "./use-cases"
+import { connectZero, disconnectZero, zeroStatus } from "./zero"
 
 /**
  * `listRecords` cap. The engine's `findRecords` defaults to 100 — fine for a
@@ -327,6 +351,10 @@ const adminSqlOn = <A>(
 
 // Casting helper for the loosely-typed (UC<unknown>) use-cases — runtime values
 // already match the wire schema; this just informs the handler's return type.
+/** After a membership change: synced "Assigned to" values may now resolve differently. */
+const resyncMembers = () =>
+  Effect.flatMap(OrgContext, ({ orgId }) => Effect.promise(() => resyncOrg(orgId)))
+
 const as = <A>(eff: Effect.Effect<unknown, unknown, OrgContext | EngineServices>) =>
   mapErr(eff) as Effect.Effect<A, RpcError, OrgContext | EngineServices>
 
@@ -575,6 +603,57 @@ async function assertDeactivatable(orgId: string, actor: string, userId: string)
 
 const ServerRpcs = KahunaRpcs.middleware(AuthMiddleware)
 
+/**
+ * The integrations caller. `admin` is the same `configure`-on-`org` decision
+ * `requireAdmin` makes — but as a value: a binding is open to an admin OR the
+ * member whose connection it syncs, which only `integrations/api.ts` can tell.
+ */
+const integrationCaller = Effect.map(
+  OrgContext,
+  (scope): SyncCaller => ({
+    orgId: scope.orgId,
+    actor: scope.actor,
+    admin:
+      scope.role !== "system" &&
+      scope.policy !== undefined &&
+      decide(scope.policy, "configure", { type: "org" }, false, { unconditionalOnly: true }),
+  }),
+)
+
+/** An integrations refusal as the RpcError it is on the wire (codes kept). */
+const integrationError = (e: unknown): RpcError => {
+  if (e instanceof RpcError) return e
+  if (e instanceof IntegrationRefused)
+    return new RpcError({ code: e.code, message: e.message, status: e.status })
+  if (e instanceof MappingInvalid) {
+    const detail = Array.isArray(e.detail)
+      ? e.detail.join(", ")
+      : typeof e.detail === "string"
+        ? e.detail
+        : e.code
+    return new RpcError({ code: e.code, message: detail, status: mappingStatus(e.code) })
+  }
+  console.error("[rpc] integrations call failed", e)
+  return new RpcError({ code: "INTERNAL", message: "integration call failed", status: 500 })
+}
+
+/** Run an integrations call as the caller. */
+const integration = <A>(f: (caller: SyncCaller) => Promise<A>) =>
+  Effect.flatMap(integrationCaller, (caller) =>
+    Effect.tryPromise({ try: () => f(caller), catch: integrationError }),
+  )
+
+const notFound = () => new RpcError({ code: "NOT_FOUND", message: "Not found", status: 404 })
+
+/** The record's head version, if the caller can read it — NOT_FOUND otherwise
+ *  (an unreadable record is indistinguishable from a missing one). */
+const readableHead = (recordId: string) =>
+  Effect.gen(function* () {
+    const head = yield* integration((c) => headVersionId(c.orgId, recordId))
+    if (!head) return yield* Effect.fail(notFound())
+    return yield* as<RecordVersion>(uc.getRecord(head)).pipe(Effect.mapError(notFound))
+  })
+
 const HandlersLive = ServerRpcs.toLayer(
   instrumentRpcHandlers({
     listConcepts: ({ includeArchived, withCounts }) =>
@@ -612,6 +691,12 @@ const HandlersLive = ServerRpcs.toLayer(
     // Not admin-gated: any member may shape a concept's default record version layout.
     setConceptRecordView: ({ id, recordView }) =>
       as<Concept>(uc.setConceptRecordView(id, recordView)),
+    setConceptTaskSource: ({ id, taskSource }) =>
+      adminOn<Concept>(
+        "configure",
+        { type: "concept", id },
+        uc.setConceptTaskSource(id, taskSource),
+      ),
     setConceptTitleField: ({ id, titleFieldId }) =>
       adminOn<Concept>(
         "configure",
@@ -814,6 +899,7 @@ const HandlersLive = ServerRpcs.toLayer(
           limit,
         }),
       ),
+    listTaskRecords: () => as<ReadonlyArray<TaskRecord>>(uc.listTaskRecords()),
     resolveTaskSubjects: ({ subjectIds }) =>
       as<ReadonlyArray<TaskSubjectRef>>(uc.resolveTaskSubjects(subjectIds)),
     // The engine resolves every kind it can gate itself; `person` is auth-tier and
@@ -1016,16 +1102,22 @@ const HandlersLive = ServerRpcs.toLayer(
       admin<OrgSettings>(uc.updateOrgSettings({ defaultCurrency })),
     listDeactivatedMembers: () => as<ReadonlyArray<DeactivatedMember>>(uc.listDeactivatedMembers),
     deactivateMember: ({ userId }) =>
-      requireAction("configure", { type: "member" }).pipe(
-        Effect.andThen(
-          checkThen(
-            (orgId, actor) => assertDeactivatable(orgId, actor, userId),
-            uc.deactivateMember(userId),
+      (
+        requireAction("configure", { type: "member" }).pipe(
+          Effect.andThen(
+            checkThen(
+              (orgId, actor) => assertDeactivatable(orgId, actor, userId),
+              uc.deactivateMember(userId),
+            ),
           ),
-        ),
-      ) as Effect.Effect<DeactivatedMember, RpcError, OrgContext | EngineServices>,
+        ) as Effect.Effect<DeactivatedMember, RpcError, OrgContext | EngineServices>
+      ).pipe(Effect.tap(resyncMembers)),
     reactivateMember: ({ userId }) =>
-      adminOn<{ userId: string }>("configure", { type: "member" }, uc.reactivateMember(userId)),
+      adminOn<{ userId: string }>(
+        "configure",
+        { type: "member" },
+        uc.reactivateMember(userId),
+      ).pipe(Effect.tap(resyncMembers)),
     // Automations. Reads are member-visible (a record's activity trail names the
     // automation that touched it, so the list must be resolvable); every WRITE is
     // admin-gated, because an automation writes to everyone's records.
@@ -1196,6 +1288,138 @@ const HandlersLive = ServerRpcs.toLayer(
           ),
         )
       }),
+    // ── integrations: synced objects ─────────────────────────────────────────────
+    // A binding is open to an admin or the member whose connection it syncs;
+    // integrations/api.ts decides which (it needs the connection's owner).
+    listSyncBindings: () => integration((c) => integrations.listBindings(c)),
+    setSyncEnabled: ({ bindingId, enabled }) =>
+      integration((c) => integrations.setEnabled(c, bindingId, enabled)),
+    setSyncMode: ({ bindingId, mode }) =>
+      integration((c) => integrations.setMode(c, bindingId, mode)),
+    syncNow: ({ bindingId }) => integration((c) => integrations.syncNow(c, bindingId)),
+    getSyncResetPreview: ({ bindingId }) =>
+      integration((c) => integrations.previewReset(c, bindingId)),
+    resetSync: ({ bindingId }) =>
+      integration(async (c) => {
+        await integrations.reset(c, bindingId)
+      }),
+    getSyncMapping: ({ bindingId }) => integration((c) => integrations.getMapping(c, bindingId)),
+    saveSyncMapping: ({ bindingId, conceptId, fieldMap, matchKey }) =>
+      integration((c) => integrations.putMapping(c, bindingId, { conceptId, fieldMap, matchKey })),
+    previewSyncMapping: ({ bindingId, conceptId, fieldMap, matchKey }) =>
+      integration((c) => integrations.preview(c, bindingId, { conceptId, fieldMap, matchKey })),
+    getSyncScope: ({ bindingId }) => integration((c) => integrations.getScope(c, bindingId)),
+    setSyncScopeMode: ({ bindingId, mode }) =>
+      integration((c) => integrations.putScopeMode(c, bindingId, mode)),
+    browseSyncRemote: ({ bindingId, search, page }) =>
+      integration((c) =>
+        integrations.browse(c, bindingId, { search: search ?? null, page: page ?? null }),
+      ),
+    setSyncPicks: ({ bindingId, picks }) =>
+      integration((c) =>
+        integrations.pick(
+          c,
+          bindingId,
+          picks.map((p) => ({ externalId: p.externalId, label: p.label ?? null, state: p.state })),
+        ),
+      ),
+    includeNextSync: ({ bindingId, count }) =>
+      integration((c) => integrations.pickNext(c, bindingId, count)),
+    stopSyncingRecord: ({ recordId }) => integration((c) => integrations.stopRecord(c, recordId)),
+    // Whoever can read the record may see its sync state.
+    getRecordSyncState: ({ recordId }) =>
+      readableHead(recordId).pipe(
+        Effect.andThen(integration((c) => integrations.recordState(c.orgId, recordId))),
+      ),
+    listSyncConflicts: () =>
+      requireAdmin.pipe(Effect.andThen(integration((c) => integrations.conflicts(c.orgId)))),
+    // Any reader of the record: "remote" only settles; "local" re-applies the
+    // local value through the ordinary write, so the member's own write access
+    // applies and the two-way guard queues the push like any other edit.
+    resolveSyncConflict: ({ id, keep }) =>
+      Effect.gen(function* () {
+        const conflict = yield* integration((c) => integrations.conflictById(c.orgId, id))
+        if (!conflict) return yield* Effect.fail(notFound())
+        const head = yield* readableHead(conflict.recordId)
+        if (keep === "local") {
+          if (conflict.kind !== "field" || !conflict.fieldId)
+            return yield* Effect.fail(
+              new RpcError({
+                code: "CANNOT_KEEP_LOCAL",
+                message: "Only a field conflict can keep the local value",
+                status: 400,
+              }),
+            )
+          const patch = { [conflict.fieldId]: conflict.localValue }
+          yield* checkThen(
+            (orgId) => assertMembersForRecordVersion(orgId, head.id, patch),
+            uc.updateRecord(head.id, Number(head.version), patch),
+          )
+        }
+        yield* integration((c) => integrations.settleConflict(c, id, keep))
+      }),
+    listFailedSyncJobs: () =>
+      requireAdmin.pipe(Effect.andThen(integration((c) => integrations.failedJobs(c.orgId)))),
+    retrySyncJob: ({ id }) =>
+      requireAdmin.pipe(Effect.andThen(integration((c) => integrations.retryJob(c.orgId, id)))),
+    // ── integrations: Zero ───────────────────────────────────────────────────────
+    getZeroStatus: () => integration((c) => zeroStatus(c.orgId)),
+    connectZero: ({ apiKey, workspaceId }) =>
+      requireAdmin.pipe(
+        Effect.andThen(integration((c) => connectZero(c.orgId, c.actor, { apiKey, workspaceId }))),
+      ),
+    disconnectZero: () =>
+      requireAdmin.pipe(Effect.andThen(integration((c) => disconnectZero(c.orgId)))),
+    // ── integrations: key-based connectors (admin connects, members read) ──────
+    getLinearStatus: () => integration((c) => linearStatus(c.orgId)),
+    connectLinear: (input) =>
+      requireAdmin.pipe(Effect.andThen(integration((c) => connectLinear(c.orgId, c.actor, input)))),
+    disconnectLinear: () =>
+      requireAdmin.pipe(Effect.andThen(integration((c) => disconnectLinear(c.orgId, c.actor)))),
+    getPosthogStatus: () => integration((c) => posthogStatus(c.orgId, c.admin)),
+    connectPosthog: (input) =>
+      requireAdmin.pipe(
+        Effect.andThen(integration((c) => connectPosthog(c.orgId, c.actor, input))),
+      ),
+    disconnectPosthog: () =>
+      requireAdmin.pipe(Effect.andThen(integration((c) => disconnectPosthog(c.orgId, c.actor)))),
+    getApolloStatus: () => integration((c) => apolloStatus(c.orgId)),
+    connectApollo: (input) =>
+      requireAdmin.pipe(Effect.andThen(integration((c) => connectApollo(c.orgId, c.actor, input)))),
+    disconnectApollo: () =>
+      requireAdmin.pipe(Effect.andThen(integration((c) => disconnectApollo(c.orgId, c.actor)))),
+    getClayStatus: () => integration((c) => clayStatus(c.orgId, c.admin)),
+    connectClay: (input) =>
+      requireAdmin.pipe(Effect.andThen(integration((c) => connectClay(c.orgId, c.actor, input)))),
+    disconnectClay: () =>
+      requireAdmin.pipe(Effect.andThen(integration((c) => disconnectClay(c.orgId, c.actor)))),
+    // ── integrations: OAuth connectors ───────────────────────────────────────────
+    // A start returns the consent URL; the callback (REST) then checks the
+    // browser session is the same user that started it.
+    getGoogleStatus: () => integration((c) => googleStatus(c.orgId, c.actor)),
+    startGoogleConnect: (input) => integration((c) => startGoogleConnect(c.orgId, c.actor, input)),
+    disconnectGoogle: () => integration((c) => disconnectGoogle(c.orgId, c.actor)),
+    getSlackStatus: () => integration((c) => slackStatus(c.orgId, c.actor)),
+    startSlackConnect: (input) =>
+      requireAdmin.pipe(
+        Effect.andThen(integration((c) => startSlackConnect(c.orgId, c.actor, input))),
+      ),
+    startSlackUserConnect: (input) =>
+      integration((c) => startSlackUserConnect(c.orgId, c.actor, input)),
+    disconnectSlack: () =>
+      requireAdmin.pipe(Effect.andThen(integration((c) => disconnectSlack(c.orgId, c.actor)))),
+    disconnectSlackUser: () => integration((c) => disconnectSlackUser(c.orgId, c.actor)),
+    // ── integrations: per-org settings ───────────────────────────────────────────
+    getIntegrationSettings: () => integration((c) => integrationSettingsState(c.orgId, c.admin)),
+    updateIntegrationSettings: (patch) =>
+      requireAdmin.pipe(
+        Effect.andThen(
+          integration(async (c) => {
+            await updateIntegrationSettings(c.orgId, c.actor, patch)
+            return integrationSettingsState(c.orgId, true)
+          }),
+        ),
+      ),
   }),
 ).pipe(Layer.provide(EngineBase))
 

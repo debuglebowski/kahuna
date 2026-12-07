@@ -1,4 +1,5 @@
 import { createHash, createHmac, randomUUID, timingSafeEqual } from "node:crypto"
+import type { LinearStatus } from "@kahunalabs/contract"
 import { and, eq } from "drizzle-orm"
 import { linearAuditLog, linearConnection } from "#db"
 import { db, pool } from "./db"
@@ -7,7 +8,9 @@ import type { Connector, ExternalRecord } from "./integrations/connector"
 import { decryptToken, encryptToken, webhookTokenFrom } from "./integrations/crypto"
 import { connectorFailure } from "./integrations/errors"
 import { sleepBeforeRetry } from "./integrations/http"
+import { memberFor, membersByEmail } from "./integrations/members"
 import type { ProvisionConceptSpec } from "./integrations/records"
+import { IntegrationRefused } from "./integrations/refused"
 import { connectionForOrgIn } from "./integrations/rows"
 import {
   applyRemote,
@@ -129,9 +132,9 @@ const ISSUES_QUERY = `query Issues($after: String, $filter: IssueFilter) {
   issues(first: 100, after: $after, filter: $filter) {
     pageInfo { hasNextPage endCursor }
     nodes {
-      id identifier title url priority updatedAt
+      id identifier title url priority updatedAt dueDate
       state { name type }
-      assignee { id name }
+      assignee { id name email }
       team { id key }
     }
   }
@@ -142,9 +145,9 @@ const BROWSE_QUERY = `query Browse($first: Int!, $after: String, $filter: IssueF
   issues(first: $first, after: $after, filter: $filter, orderBy: updatedAt) {
     pageInfo { hasNextPage endCursor }
     nodes {
-      id identifier title url priority updatedAt
+      id identifier title url priority updatedAt dueDate
       state { name type }
-      assignee { id name }
+      assignee { id name email }
       team { id key }
     }
   }
@@ -154,9 +157,9 @@ const BROWSE_QUERY = `query Browse($first: Int!, $after: String, $filter: IssueF
 // "gone" — the same thing a full snapshot concludes from its absence.
 const ISSUE_QUERY = `query Issue($id: String!) {
   issue(id: $id) {
-    id identifier title url priority updatedAt archivedAt trashed
+    id identifier title url priority updatedAt dueDate archivedAt trashed
     state { name type }
-    assignee { id name }
+    assignee { id name email }
     team { id key }
   }
 }`
@@ -165,9 +168,9 @@ const ISSUE_UPDATE_MUTATION = `mutation IssueUpdate($id: String!, $input: IssueU
   issueUpdate(id: $id, input: $input) {
     success
     issue {
-      id identifier title url priority updatedAt
+      id identifier title url priority updatedAt dueDate
       state { name type }
-      assignee { id name }
+      assignee { id name email }
       team { id key }
     }
   }
@@ -189,9 +192,9 @@ const ISSUE_CLOSE_QUERY = `query IssueClose($id: String!) {
 
 // The node selection every write-back must return, so its result can feed
 // straight into `mirrorIssue` without a second round trip.
-const ISSUE_NODE_FIELDS = `id identifier title url priority updatedAt
+const ISSUE_NODE_FIELDS = `id identifier title url priority updatedAt dueDate
   state { name type }
-  assignee { id name }
+  assignee { id name email }
   team { id key }`
 
 const ISSUE_CREATE_MUTATION = `mutation IssueCreate($input: IssueCreateInput!) {
@@ -246,23 +249,23 @@ type LinearIssueNode = {
   priority?: number | null
   updatedAt?: string | null
   state?: { name?: string | null; type?: string | null } | null
-  assignee?: { id?: string | null; name?: string | null } | null
+  assignee?: { id?: string | null; name?: string | null; email?: string | null } | null
   team?: { id?: string | null; key?: string | null } | null
+  /** Timeless date, "YYYY-MM-DD". */
+  dueDate?: string | null
 }
 
 // ── connect / disconnect / status ───────────────────────────────────────────
 
-export async function connectLinear(req: Request) {
-  // Admin-only: one org-wide API key + webhook secret drives the Ticket mirror
-  // for every member.
-  const org = await resolveAdmin(req)
-  if (!org.ok) return json({ error: org.code }, org.status)
-  const body = (await req.json().catch(() => null)) as {
-    apiKey?: string
-    webhookSecret?: string
-  } | null
-  const token = body?.apiKey?.trim()
-  if (!token) return json({ error: "API_KEY_REQUIRED" }, 400)
+/** Connect the org's Linear with an API key. The caller is an admin (the RPC gate):
+ *  one org-wide key + webhook secret drives the issue sync for every member. */
+export async function connectLinear(
+  orgId: string,
+  actor: string,
+  input: { readonly apiKey: string; readonly webhookSecret?: string | null },
+): Promise<LinearStatus> {
+  const token = input.apiKey.trim()
+  if (!token) throw new IntegrationRefused("API_KEY_REQUIRED", 400)
 
   let viewer: { id?: string; name?: string }
   try {
@@ -273,19 +276,20 @@ export async function connectLinear(req: Request) {
     if (!data?.viewer?.id) throw new Error("viewer query returned no user")
     viewer = data.viewer
   } catch (error) {
-    // Bad key / unreachable host → surface as an auth failure, not a 500. The
-    // upstream body goes to the log, not the client (see integrations/errors.ts).
-    return json(
-      { error: "INVALID_API_KEY", detail: connectorFailure("linear", "connect", error) },
+    // Bad key / unreachable host → an auth failure, not a 500. The upstream body
+    // goes to the log, not the client (see integrations/errors.ts).
+    throw new IntegrationRefused(
+      "INVALID_API_KEY",
       400,
+      connectorFailure("linear", "connect", error),
     )
   }
 
-  const existing = await connectionForOrg(org.orgId)
-  const webhookSecret = body?.webhookSecret?.trim()
+  const existing = await connectionForOrg(orgId)
+  const webhookSecret = input.webhookSecret?.trim()
   const values = {
-    orgId: org.orgId,
-    userId: org.actor,
+    orgId,
+    userId: actor,
     token: encryptToken(token),
     webhookToken: existing?.webhookToken ?? randomUUID(),
     webhookSecret: webhookSecret ? encryptToken(webhookSecret) : (existing?.webhookSecret ?? null),
@@ -302,10 +306,10 @@ export async function connectLinear(req: Request) {
         .where(eq(linearConnection.id, existing.id))
         .returning()
     : await db.insert(linearConnection).values(values).returning()
-  if (!connection) return json({ error: "CONNECTION_WRITE_FAILED" }, 500)
+  if (!connection) throw new IntegrationRefused("CONNECTION_WRITE_FAILED", 500)
   await audit({
-    orgId: org.orgId,
-    userId: org.actor,
+    orgId,
+    userId: actor,
     connectionId: connection.id,
     action: "connect",
     detail: { viewerId: viewer.id },
@@ -313,33 +317,26 @@ export async function connectLinear(req: Request) {
   // Creates the Issue binding — off, so nothing imports until someone enables it.
   await syncConnection(linearConnector, connection).catch((error) =>
     audit({
-      orgId: org.orgId,
-      userId: org.actor,
+      orgId,
+      userId: actor,
       connectionId: connection.id,
       action: "sync.initial",
       status: "error",
       detail: { error: String(error) },
     }),
   )
-  return statusPayload(req)
+  return linearStatus(orgId)
 }
 
-export async function disconnectLinear(req: Request) {
-  const org = await resolveAdmin(req)
-  if (!org.ok) return json({ error: org.code }, org.status)
-  const connection = await connectionForOrg(org.orgId)
-  if (!connection) return json({ ok: true })
+/** Admin (the RPC gate). Imported records stay. */
+export async function disconnectLinear(orgId: string, actor: string): Promise<void> {
+  const connection = await connectionForOrg(orgId)
+  if (!connection) return
   await db
     .update(linearConnection)
     .set({ status: "disconnected", token: null, disconnectedAt: new Date() })
     .where(eq(linearConnection.id, connection.id))
-  await audit({
-    orgId: org.orgId,
-    userId: org.actor,
-    connectionId: connection.id,
-    action: "disconnect",
-  })
-  return json({ ok: true })
+  await audit({ orgId, userId: actor, connectionId: connection.id, action: "disconnect" })
 }
 
 const webhookUrlFor = (token: string | null | undefined): string | null => {
@@ -360,27 +357,33 @@ const syncHealth = async (connectionId: string) => {
   }
 }
 
-async function statusPayload(req: Request) {
-  const org = await resolveOrg(req)
-  if (!org.ok) return json({ error: org.code }, org.status)
-  const connection = await connectionForOrg(org.orgId)
+export async function linearStatus(orgId: string): Promise<LinearStatus> {
+  const connection = await connectionForOrg(orgId)
   // Linear auth is a per-org key (no server-side OAuth creds), so it is never
   // "disabled" the way Google is — `configured` is always true.
-  if (connection?.status !== "connected") {
-    return json({ configured: true, connected: false })
-  }
-  return json({
+  if (connection?.status !== "connected")
+    return {
+      configured: true,
+      connected: false,
+      viewerId: null,
+      viewerName: null,
+      lastSyncAt: null,
+      lastError: null,
+      webhookUrl: null,
+      webhookConfigured: false,
+    }
+  const health = await syncHealth(connection.id)
+  return {
     configured: true,
     connected: true,
     viewerId: connection.viewerId,
     viewerName: connection.viewerName,
-    ...(await syncHealth(connection.id)),
+    lastSyncAt: health.lastSyncAt?.toISOString() ?? null,
+    lastError: health.lastError,
     webhookUrl: webhookUrlFor(connection.webhookToken),
     webhookConfigured: Boolean(connection.webhookSecret),
-  })
+  }
 }
-
-export const linearStatus = (req: Request) => statusPayload(req)
 
 // ── the connector ─────────────────────────────────────────────────────────────
 
@@ -405,11 +408,21 @@ const TICKET_CONCEPT: ProvisionConceptSpec = {
   color: "#8b5cf6",
   managedBy: "linear",
   titleFieldKey: "title",
+  // Each member's open tickets show in their task list.
+  taskSource: {
+    assigneeKey: "assignedTo",
+    statusKey: "status",
+    closedValues: ["completed", "canceled"],
+    dueKey: "dueDate",
+  },
   fields: [
     { key: "identifier", name: "Identifier", kind: "text", config: { unique: true }, icon: "🔖" },
     { key: "title", name: "Title", kind: "text" },
     { key: "status", name: "Status", kind: "enum", config: { options: [...LINEAR_STATE_TYPES] } },
     { key: "assignee", name: "Assignee", kind: "text", icon: "👤" },
+    // The assignee as a Kahuna member (matched by email); empty when they aren't one.
+    { key: "assignedTo", name: "Assigned to", kind: "user", icon: "👤" },
+    { key: "dueDate", name: "Due date", kind: "date", icon: "📅" },
     { key: "team", name: "Team", kind: "text" },
     { key: "priority", name: "Priority", kind: "number" },
     { key: "url", name: "URL", kind: "text" },
@@ -420,7 +433,10 @@ const TICKET_CONCEPT: ProvisionConceptSpec = {
 
 /** A Linear issue node → the generic shape. `null` clears a field (an issue whose
  *  assignee was removed must lose it here too); an unknown state type is left alone. */
-const issueToExternal = (node: LinearIssueNode): ExternalRecord => {
+const issueToExternal = (
+  node: LinearIssueNode,
+  members: ReadonlyMap<string, string>,
+): ExternalRecord => {
   const stateType = node.state?.type
   return {
     externalId: node.id,
@@ -431,6 +447,8 @@ const issueToExternal = (node: LinearIssueNode): ExternalRecord => {
       title: node.title ?? null,
       status: stateType ? (KNOWN_STATE_TYPES.has(stateType) ? stateType : undefined) : null,
       assignee: node.assignee?.name ?? null,
+      assignedTo: memberFor(members, node.assignee?.email),
+      dueDate: node.dueDate ?? null,
       team: node.team?.key ?? null,
       priority: typeof node.priority === "number" ? node.priority : null,
       url: node.url ?? null,
@@ -440,6 +458,17 @@ const issueToExternal = (node: LinearIssueNode): ExternalRecord => {
 }
 
 type LinearConn = typeof linearConnection.$inferSelect
+
+/** Issue nodes → the generic shape, assignees resolved to members in one query. */
+const toExternals = async (conn: LinearConn, nodes: ReadonlyArray<LinearIssueNode>) => {
+  const members = await membersByEmail(
+    conn.orgId,
+    nodes.map((n) => n.assignee?.email),
+  )
+  return nodes.map((n) => issueToExternal(n, members))
+}
+const toExternal = async (conn: LinearConn, node: LinearIssueNode) =>
+  (await toExternals(conn, [node]))[0] as ExternalRecord
 
 // ── two-way push ───────────────────────────────────────────────────────────
 
@@ -553,7 +582,7 @@ export const linearConnector: Connector<LinearConn> = {
             ? (data.issues.pageInfo.endCursor ?? null)
             : null
           return {
-            records: nodes.map(issueToExternal),
+            records: await toExternals(conn, nodes),
             nextPage: after ? ({ after, max } satisfies IssuePage) : null,
             nextSince: max ?? since,
           }
@@ -570,7 +599,10 @@ export const linearConnector: Connector<LinearConn> = {
             filter: search ? { title: { containsIgnoreCase: search } } : {},
           })
           return {
-            records: (data.issues?.nodes ?? []).filter((n) => n?.id).map(issueToExternal),
+            records: await toExternals(
+              conn,
+              (data.issues?.nodes ?? []).filter((n) => n?.id),
+            ),
             nextPage: data.issues?.pageInfo?.hasNextPage
               ? (data.issues.pageInfo.endCursor ?? null)
               : null,
@@ -583,7 +615,7 @@ export const linearConnector: Connector<LinearConn> = {
             }>(tokenFor(conn), ISSUE_QUERY, { id: externalId })
             const issue = data.issue
             if (!issue?.id || issue.archivedAt || issue.trashed) return null
-            return issueToExternal(issue)
+            return toExternal(conn, issue)
           } catch (e) {
             // A deleted issue is a GraphQL "Entity not found", not an HTTP 404.
             if (/not found/i.test(String((e as Error)?.message))) return null
@@ -603,7 +635,7 @@ export const linearConnector: Connector<LinearConn> = {
             }>(tokenFor(conn), ISSUE_CREATE_MUTATION, { input })
             const issue = data.issueCreate?.issue
             if (!issue?.id) throw new Error("Linear issueCreate returned no issue")
-            return issueToExternal(issue)
+            return toExternal(conn, issue)
           },
           update: async (conn, issueId, changes) => {
             const input = await issueInput(conn, changes, async () => {
@@ -623,7 +655,7 @@ export const linearConnector: Connector<LinearConn> = {
             )
             const issue = data.issueUpdate?.issue
             if (!issue?.id) throw new Error("Linear issueUpdate returned no issue")
-            return issueToExternal(issue)
+            return toExternal(conn, issue)
           },
         },
       },
@@ -698,7 +730,7 @@ const mirrorIssue = async (conn: LinearConn, node: LinearIssueNode) => {
   const binding = await ensureBinding(linearConnector, conn, object)
   // Off, or left out of its Records: the sync isn't ours to update.
   if (!isLive(binding) || !(await inScope(binding, [node.id])).has(node.id)) return
-  await applyRemote(binding, linearConnector.ref(conn), issueToExternal(node))
+  await applyRemote(binding, linearConnector.ref(conn), await toExternal(conn, node))
 }
 
 // ── write-back ──────────────────────────────────────────────────────────────

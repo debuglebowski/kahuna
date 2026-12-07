@@ -2,7 +2,7 @@ import { readFileSync } from "node:fs"
 import path from "node:path"
 import { KahunaRpcs } from "@kahunalabs/contract"
 import { describe, expect, it } from "vitest"
-import { ADMIN_READS, AUDITED_RPCS } from "./rpcAudit"
+import { ADMIN_READS, AUDITED_RPCS, SELF_AUDITED } from "./rpcAudit"
 
 /**
  * The invariant that keeps the audit trail complete: every RPC handler behind an
@@ -33,18 +33,21 @@ describe("RPC audit coverage", () => {
     // Guards the parser itself: if the handler layout changes and it finds nothing,
     // the check below would pass vacuously.
     expect(gated.length).toBeGreaterThan(40)
-    const uncovered = gated.filter((n) => !(n in AUDITED_RPCS) && !ADMIN_READS.has(n))
+    const uncovered = gated.filter(
+      (n) => !(n in AUDITED_RPCS) && !ADMIN_READS.has(n) && !SELF_AUDITED.has(n),
+    )
     expect(uncovered, `admin-gated RPCs with no audit decision: ${uncovered.join(", ")}`).toEqual(
       [],
     )
   })
 
-  it("nothing is both audited and declared a read", () => {
+  it("nothing is in more than one category", () => {
     expect([...ADMIN_READS].filter((n) => n in AUDITED_RPCS)).toEqual([])
+    expect([...SELF_AUDITED].filter((n) => n in AUDITED_RPCS || ADMIN_READS.has(n))).toEqual([])
   })
 
   it("every named RPC exists in the contract", () => {
-    for (const n of [...Object.keys(AUDITED_RPCS), ...ADMIN_READS])
+    for (const n of [...Object.keys(AUDITED_RPCS), ...ADMIN_READS, ...SELF_AUDITED])
       expect(KahunaRpcs.requests.has(n), n).toBe(true)
   })
 })

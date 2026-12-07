@@ -1,0 +1,1 @@
+ALTER TABLE "integration_link" ADD COLUMN "created_record" boolean DEFAULT false NOT NULL;

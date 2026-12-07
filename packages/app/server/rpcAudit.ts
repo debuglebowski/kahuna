@@ -41,6 +41,7 @@ export const AUDITED_RPCS: Readonly<Record<string, Audited>> = {
   updateConcept: ["schema.concept.updated", "concept"],
   setConceptTitleField: ["schema.concept.title_field_set", "concept"],
   setConceptSingleRecord: ["schema.concept.single_record_set", "concept"],
+  setConceptTaskSource: ["schema.concept.task_source_set", "concept"],
   archiveConcept: ["schema.concept.archived", "concept"],
   restoreConcept: ["schema.concept.restored", "concept"],
   deleteConcept: ["schema.concept.deleted", "concept"],
@@ -83,6 +84,26 @@ export const AUDITED_RPCS: Readonly<Record<string, Audited>> = {
   archiveAutomation: ["automation.archived", "automation"],
   restoreAutomation: ["automation.restored", "automation"],
   deleteAutomation: ["automation.deleted", "automation"],
+  // integrations: what syncs into the org's records, and with whose key
+  connectZero: ["integration.zero.connected", "org"],
+  disconnectZero: ["integration.zero.disconnected", "org"],
+  connectLinear: ["integration.linear.connected", "org"],
+  disconnectLinear: ["integration.linear.disconnected", "org"],
+  connectPosthog: ["integration.posthog.connected", "org"],
+  disconnectPosthog: ["integration.posthog.disconnected", "org"],
+  connectApollo: ["integration.apollo.connected", "org"],
+  disconnectApollo: ["integration.apollo.disconnected", "org"],
+  connectClay: ["integration.clay.connected", "org"],
+  disconnectClay: ["integration.clay.disconnected", "org"],
+  // The install itself lands in the OAuth callback (slack_audit_log).
+  startSlackConnect: ["integration.slack.install_started", "org"],
+  disconnectSlack: ["integration.slack.disconnected", "org"],
+  setSyncEnabled: ["integration.binding.enabled_set", "binding"],
+  setSyncMode: ["integration.binding.mode_set", "binding"],
+  saveSyncMapping: ["integration.binding.mapping_saved", "binding"],
+  setSyncScopeMode: ["integration.binding.scope_set", "binding"],
+  resetSync: ["integration.binding.reset", "binding"],
+  retrySyncJob: ["integration.job.retried", "job"],
 }
 
 /**
@@ -96,10 +117,21 @@ export const ADMIN_READS: ReadonlySet<string> = new Set([
   "effectiveAccess",
   "explainAccess",
   "testAutomation", // dry run, writes nothing
+  "listSyncConflicts",
+  "listFailedSyncJobs",
+])
+
+/**
+ * Admin-gated RPCs that write their OWN security event, because it carries detail
+ * this wrapper can't lift from a payload (e.g. which capabilities are now on).
+ * Covered for the invariant test; never also in `AUDITED_RPCS` (double entries).
+ */
+export const SELF_AUDITED: ReadonlySet<string> = new Set([
+  "updateIntegrationSettings", // integration.settings.updated, integrationSettings.ts
 ])
 
 /** Payload fields that are identifiers, in priority order. Strings only, short. */
-const ID_FIELDS = ["userId", "ruleId", "roleId", "id", "conceptId"] as const
+const ID_FIELDS = ["userId", "ruleId", "roleId", "id", "bindingId", "conceptId"] as const
 
 const idsOf = (payload: unknown): Partial<Record<(typeof ID_FIELDS)[number], string>> => {
   const out: Partial<Record<(typeof ID_FIELDS)[number], string>> = {}
@@ -142,7 +174,9 @@ export const instrumentHandler =
                       ? (ids.roleId ?? ids.id)
                       : kind === "rule"
                         ? ids.ruleId
-                        : (ids.id ?? ids.conceptId)
+                        : kind === "binding"
+                          ? ids.bindingId
+                          : (ids.id ?? ids.conceptId)
                 securityEvent({
                   event,
                   outcome: "success",

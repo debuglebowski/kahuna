@@ -11,9 +11,11 @@ import { cliCommands } from "./commands/cli.ts"
 import { conceptCommands } from "./commands/concept.ts"
 import { dashboardCommands } from "./commands/dashboard.ts"
 import { eventCommands } from "./commands/event.ts"
+import { integrationCommands } from "./commands/integration.ts"
 import { labelCommands } from "./commands/label.ts"
 import { noteCommands } from "./commands/note.ts"
 import { organizationCommands } from "./commands/organization.ts"
+import { providerCommands } from "./commands/providers.ts"
 import { recordCommands } from "./commands/record.ts"
 import { relationCommands } from "./commands/relation.ts"
 import { sidebarCommands } from "./commands/sidebar.ts"
@@ -47,6 +49,8 @@ export const registry = new Registry([
   ...dashboardCommands,
   ...automationCommands,
   ...labelCommands,
+  ...integrationCommands,
+  ...providerCommands,
   ...recordCommands,
   ...relationCommands,
   ...sidebarCommands,

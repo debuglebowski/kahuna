@@ -1,19 +1,14 @@
 import { randomUUID } from "node:crypto"
 import { eq } from "drizzle-orm"
+import type { Effect } from "effect"
 import { afterEach, beforeEach, describe, expect, it } from "vitest"
 import { clayConnection, clayJob } from "#db"
 import { auth } from "./auth"
-import {
-  clayPost,
-  clayStatus,
-  connectClay,
-  enrichForRequest,
-  handleClayCallback,
-  setClayFetchForTest,
-} from "./clay"
+import { clayPost, enrichForRequest, handleClayCallback, setClayFetchForTest } from "./clay"
 import { db } from "./db"
 import { decryptToken, encryptToken } from "./integrations/crypto"
 import { createUserDirect } from "./provision"
+import { rpcAs } from "./rpc-test-client"
 import { runEngineOrThrow, systemScope } from "./runtime"
 import { addField, createConcept, createRecord, getRecord, listFields } from "./use-cases"
 
@@ -55,6 +50,17 @@ const post = (path: string, actor: { headers: Headers }, body: unknown) => {
     headers,
     body: JSON.stringify(body),
   })
+}
+
+type Client = Parameters<Parameters<ReturnType<typeof rpcAs>["call"]>[0]>[0]
+/** One RPC over the wire, as the actor's sign-in. */
+const rpc = async <A>(actor: { headers: Headers }, f: (c: Client) => Effect.Effect<A, unknown>) => {
+  const api = rpcAs(actor.headers.get("cookie") ?? "")
+  try {
+    return await api.call(f)
+  } finally {
+    await api.dispose()
+  }
 }
 
 type FieldRow = { id: string; name: string }
@@ -156,11 +162,9 @@ describe("Clay integration", () => {
 
   it("connect stores the webhook URL encrypted and returns a callback URL", async () => {
     const actor = await signUpAndOrg()
-    const res = await connectClay(
-      post("connect", actor, { tableWebhookUrl: "https://clay.test/webhook/abc" }),
+    const payload = await rpc(actor, (c) =>
+      c.connectClay({ tableWebhookUrl: "https://clay.test/webhook/abc" }),
     )
-    expect(res.status).toBe(200)
-    const payload = (await res.json()) as Record<string, unknown>
     expect(payload.connected).toBe(true)
     expect(typeof payload.callbackUrl).toBe("string")
     expect(payload.callbackUrl).toContain("/api/integrations/clay/callback")
@@ -186,19 +190,15 @@ describe("Clay integration", () => {
 
   it("rejects an invalid webhook URL with a 400", async () => {
     const actor = await signUpAndOrg()
-    const res = await connectClay(post("connect", actor, { tableWebhookUrl: "not-a-url" }))
-    expect(res.status).toBe(400)
-    const payload = (await res.json()) as { error?: string }
-    expect(payload.error).toBe("INVALID_WEBHOOK_URL")
+    await expect(
+      rpc(actor, (c) => c.connectClay({ tableWebhookUrl: "not-a-url" })),
+    ).rejects.toMatchObject({ code: "INVALID_WEBHOOK_URL", status: 400 })
   })
 
   it("status reports the connected shape with the callback URL", async () => {
     const actor = await signUpAndOrg()
     const { secret } = await seedConnection(actor.orgId, actor.userId)
-    const res = await clayStatus(
-      new Request("http://localhost/api/integrations/clay/status", { headers: actor.headers }),
-    )
-    const payload = (await res.json()) as Record<string, unknown>
+    const payload = await rpc(actor, (c) => c.getClayStatus({}))
     expect(payload.configured).toBe(true)
     expect(payload.connected).toBe(true)
     // Secret out of the URL, returned separately (admin-only) for the header.

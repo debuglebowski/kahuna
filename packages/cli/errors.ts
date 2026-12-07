@@ -80,11 +80,64 @@ const MESSAGES: Record<string, string> = {
     "That concept has more than one record, so it cannot become single-record.",
   RECORD_NOT_PUBLISHED: "That record has no published version yet.",
   ATTACHMENT_TOO_LARGE: "The file is larger than the server accepts.",
+  // integrations
+  API_KEY_REQUIRED: "An API key is required.",
+  INVALID_API_KEY: "The provider rejected that API key",
+  NO_WORKSPACE: "That key sees no workspace.",
+  UNKNOWN_WORKSPACE: "That key does not see that workspace.",
+  WORKSPACE_CHANGE_UNSUPPORTED:
+    "Already connected to another workspace; switching would orphan every synced record.",
+  NOT_ENABLED: "That object is not syncing; enable it first.",
+  TWO_WAY_UNSUPPORTED: "That object can only sync one way.",
+  PENDING_CHANGES: "Edits are still waiting to be pushed.",
+  SYNC_RUNNING: "A sync is running right now.",
+  RESETTING: "A reset is still deleting imported records.",
+  NOT_CONNECTED: "The integration is not connected.",
+  BROWSE_UNSUPPORTED: "That integration can't list its records.",
+  TOO_MANY: "Too many at once.",
+  CONCEPT_NOT_ALLOWED: "That concept can't receive synced records.",
+  INCOMPATIBLE_FIELD: "A field doesn't fit the property mapped onto it",
+  NOTHING_MAPPED: "Map at least one property.",
+  REQUIRED_FIELD_UNMAPPED: "Required fields with no property mapped",
+  MATCH_KEY_UNMAPPED: "The property records are matched on must be mapped.",
+  UNKNOWN_FIELD: "The mapping names a field that is not on that concept",
+  UNKNOWN_PROPERTY: "The mapping names a property the provider does not have",
+  CANNOT_KEEP_LOCAL: "Only a field conflict can keep the local value.",
+  NOT_CONFIGURED: "This server is not set up for that integration",
+  NO_CAPABILITIES_ENABLED: "The org has no capabilities enabled for that integration.",
+  NO_SLACK_CONNECTION: "Slack is not installed in the workspace yet.",
+  INVALID_HOST: "That host is not an https origin.",
+  NO_PROJECTS: "That key sees no PostHog project.",
+  PROJECT_NOT_FOUND: "That key does not see that project.",
+  TABLE_WEBHOOK_URL_REQUIRED: "The Clay table webhook URL is required.",
+  INVALID_WEBHOOK_URL: "That is not an http(s) URL.",
+  INVALID_FIELD: "Invalid setting",
+  INVALID_VALUE: "Out-of-range value",
+  MISSING_FIELDS: "Nothing to change.",
 }
+
+/** Codes whose server message names WHAT (a field, the provider's reason):
+ *  printed after the sentence, or the user is left to guess which. */
+const DETAILED = new Set([
+  "INVALID_API_KEY",
+  "INCOMPATIBLE_FIELD",
+  "REQUIRED_FIELD_UNMAPPED",
+  "UNKNOWN_FIELD",
+  "UNKNOWN_PROPERTY",
+  "NOT_CONFIGURED",
+  "INVALID_FIELD",
+  "INVALID_VALUE",
+])
 
 const HINTS: Record<string, string> = {
   UNAUTHENTICATED: "Run `allt auth login` first.",
   NO_ACTIVE_ORG: "Ask an administrator to add you to the organization.",
+  PENDING_CHANGES: "Try again once they are synced.",
+  SYNC_RUNNING: "Try again in a moment.",
+  RESETTING: "Try again once it finishes.",
+  NOT_ENABLED: "`kahuna integration enable <object>`.",
+  NO_CAPABILITIES_ENABLED: "`kahuna integration settings set --google-capabilities <ids>` (admin).",
+  NO_SLACK_CONNECTION: "An admin runs `kahuna integration slack connect` first.",
   VERSION_CONFLICT: "Re-run the command; it re-reads before writing.",
   CONCEPT_IN_USE: "Delete or archive its records first, or archive the concept instead.",
   FIELD_IN_USE: "Archive the field instead — archiving keeps the data and is reversible.",
@@ -123,7 +176,10 @@ export const toFailure = (e: unknown): { message: string; hint?: string; exitCod
     return {
       // An unknown code is printed as-is; the server's own message follows when
       // it adds anything the code does not already say.
-      message: known ?? (code || e.message || "Request failed"),
+      message:
+        known && DETAILED.has(code) && e.message && e.message !== code
+          ? `${known}: ${e.message}`
+          : (known ?? (code || e.message || "Request failed")),
       hint: HINTS[code],
       exitCode: exitCodeForStatus(e.status),
     }

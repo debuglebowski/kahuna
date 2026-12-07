@@ -40,6 +40,7 @@ import type {
   SubjectKind,
   Task,
   TaskPriority,
+  TaskSource,
   TaskStatus,
   TaskStatusCategory,
   VersionStatus,
@@ -67,6 +68,8 @@ export interface ConceptRow {
   readonly record_view: unknown
   /** Field id used as the record version display label; null = first-text-field fallback. */
   readonly title_field_id: string | null
+  /** `{ enabled, assigneeFieldId, statusFieldId, closedValues, dueFieldId }`; null = unconfigured. */
+  readonly task_source: unknown
   readonly created_at: Date
   readonly archived_at: Date | null
   /** Present only when ConceptService.list is called withCounts. */
@@ -232,6 +235,7 @@ export const toConcept = (r: ConceptRow): Concept => ({
   // Same exhaustive-coercion rule as `editReach` above, but the OPPOSITE polarity:
   recordView: toInstanceViewLayout(r.record_view),
   titleFieldId: r.title_field_id,
+  taskSource: toTaskSource(r.task_source),
   createdAt: r.created_at,
   archivedAt: r.archived_at,
   ...(r.item_count == null ? {} : { recordCount: Number(r.item_count) }),
@@ -511,6 +515,21 @@ const toInstanceViewTile = (v: unknown): RecordViewTile | null => {
     y: t.y as number,
     w: t.w as number,
     h: t.h as number,
+  }
+}
+
+/** Coerce a stored task source; anything malformed reads as unconfigured. */
+export const toTaskSource = (v: unknown): TaskSource | null => {
+  if (!v || typeof v !== "object") return null
+  const o = v as Record<string, unknown>
+  if (typeof o.assigneeFieldId !== "string") return null
+  const str = (x: unknown) => (typeof x === "string" ? x : null)
+  return {
+    enabled: o.enabled === true,
+    assigneeFieldId: o.assigneeFieldId,
+    statusFieldId: str(o.statusFieldId),
+    closedValues: toIdArray(o.closedValues),
+    dueFieldId: str(o.dueFieldId),
   }
 }
 

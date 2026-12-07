@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto"
 import { and, eq } from "drizzle-orm"
+import type { Effect } from "effect"
 import { afterEach, beforeEach, describe, expect, it } from "vitest"
 import {
   googleCalendarSync,
@@ -20,18 +21,15 @@ import {
   getGoogleThread,
   googleCalendarConnector,
   googleRequest,
-  googleStatus,
   handleCalendarPush,
   handleGmailPush,
   handleGoogleCallback,
-  handleGoogleConnect,
   listGoogleThreads,
   renewWatches,
   sendGoogleMail,
   setGoogleFetchForTest,
   syncGoogleConnection,
 } from "./google"
-import { updateIntegrationSettings } from "./integrationSettings"
 import { setBindingEnabled } from "./integrations/mapping"
 import {
   applyRemoteDeletion,
@@ -42,6 +40,7 @@ import {
 } from "./integrations/sync"
 import { enabledBinding } from "./integrations/testSupport"
 import { createUserDirect } from "./provision"
+import { rpcAs } from "./rpc-test-client"
 
 const cookieHeader = (res: Response): string =>
   (res.headers.get("set-cookie") ?? "")
@@ -68,6 +67,17 @@ const signUpAndOrg = async () => {
   const session = await auth.api.getSession({ headers })
   if (!session?.user) throw new Error("missing session")
   return { headers, orgId: org.id, userId: session.user.id }
+}
+
+type Client = Parameters<Parameters<ReturnType<typeof rpcAs>["call"]>[0]>[0]
+/** One RPC over the wire, as the actor's sign-in. */
+const rpc = async <A>(actor: { headers: Headers }, f: (c: Client) => Effect.Effect<A, unknown>) => {
+  const api = rpcAs(actor.headers.get("cookie") ?? "")
+  try {
+    return await api.call(f)
+  } finally {
+    await api.dispose()
+  }
 }
 
 const okJson = (body: unknown) =>
@@ -407,28 +417,21 @@ describe("Google connect scopes", () => {
     process.env = { ...oldEnv }
   })
 
-  const connect = async (actor: { headers: Headers }, query = "") => {
-    const res = await handleGoogleConnect(
-      new Request(`http://localhost/api/integrations/google/connect${query}`, {
-        headers: actor.headers,
-      }),
-    )
-    if (res.status !== 302) return { res, scopes: [] as string[], url: null }
-    const url = new URL(res.headers.get("location") ?? "")
-    return { res, scopes: (url.searchParams.get("scope") ?? "").split(" "), url }
+  /** `startGoogleConnect` over the wire: the consent URL's scopes, or the refusal. */
+  const connect = async (actor: { headers: Headers }, capabilities?: string[]) => {
+    try {
+      const out = await rpc(actor, (c) =>
+        c.startGoogleConnect(capabilities ? { capabilities } : {}),
+      )
+      const url = new URL(out.url)
+      return { error: null, scopes: (url.searchParams.get("scope") ?? "").split(" "), url }
+    } catch (e) {
+      return { error: e as { code?: string; status?: number }, scopes: [] as string[], url: null }
+    }
   }
 
   const setCapabilities = async (actor: { headers: Headers }, google: string[] | null) => {
-    const headers = new Headers(actor.headers)
-    headers.set("content-type", "application/json")
-    const res = await updateIntegrationSettings(
-      new Request("http://localhost/api/integrations/settings", {
-        method: "POST",
-        headers,
-        body: JSON.stringify({ capabilities: { google } }),
-      }),
-    )
-    expect(res.status).toBe(200)
+    await rpc(actor, (c) => c.updateIntegrationSettings({ capabilities: { google } }))
   }
 
   it("requests calendar alone by default — no Gmail scope at all", async () => {
@@ -443,17 +446,12 @@ describe("Google connect scopes", () => {
   it("never requests a Gmail scope: the settings API refuses it and a stored selection is ignored", async () => {
     const actor = await signUpAndOrg()
     for (const id of ["gmail.metadata", "gmail.read", "gmail.send"]) {
-      const res = await updateIntegrationSettings(
-        new Request("http://localhost/api/integrations/settings", {
-          method: "POST",
-          headers: new Headers({
-            ...Object.fromEntries(actor.headers),
-            "content-type": "application/json",
-          }),
-          body: JSON.stringify({ capabilities: { google: ["calendar", id] } }),
-        }),
-      )
-      expect(res.status, id).toBe(400)
+      await expect(
+        rpc(actor, (c) =>
+          c.updateIntegrationSettings({ capabilities: { google: ["calendar", id] } }),
+        ),
+        id,
+      ).rejects.toMatchObject({ status: 400 })
     }
 
     // A selection written before the block (straight into the table, as an older
@@ -470,20 +468,17 @@ describe("Google connect scopes", () => {
   it("lets a capability param narrow the request but never widen it", async () => {
     const actor = await signUpAndOrg()
     // The param cannot pull Gmail in.
-    expect((await connect(actor, "?capability=gmail.send&capability=gmail.read")).res.status).toBe(
-      400,
-    )
-    expect((await connect(actor, "?capability=calendar")).scopes).toEqual([
-      GOOGLE_SCOPES.calendarEvents,
-    ])
+    expect((await connect(actor, ["gmail.send", "gmail.read"])).error).toMatchObject({
+      status: 400,
+    })
+    expect((await connect(actor, ["calendar"])).scopes).toEqual([GOOGLE_SCOPES.calendarEvents])
   })
 
   it("refuses to connect when every capability is disabled", async () => {
     const actor = await signUpAndOrg()
     await setCapabilities(actor, [])
-    const { res } = await connect(actor)
-    expect(res.status).toBe(400)
-    expect(((await res.json()) as { error?: string }).error).toBe("NO_CAPABILITIES_ENABLED")
+    const { error } = await connect(actor)
+    expect(error).toMatchObject({ code: "NO_CAPABILITIES_ENABLED", status: 400 })
   })
 })
 
@@ -690,10 +685,8 @@ describe("Gmail is disabled", () => {
   it("status reports no Gmail watch", async () => {
     const actor = await signUpAndOrg()
     await legacyConnection(actor)
-    const res = await googleStatus(
-      jsonRequest(actor, "http://localhost/api/integrations/google/status", "GET"),
-    )
-    expect(res.status).toBe(200)
-    expect(await res.json()).not.toHaveProperty("gmailWatchExpiresAt")
+    const status = await rpc(actor, (c) => c.getGoogleStatus({}))
+    expect(status.connected).toBe(true)
+    expect(status).not.toHaveProperty("gmailWatchExpiresAt")
   })
 })
