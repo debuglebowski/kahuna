@@ -280,7 +280,7 @@ export function Layout({ children }: { children: ReactNode }) {
                 it still opens the same modal. */}
             <UpdateNotice collapsed />
           </aside>
-          <main className="min-w-0 flex-1 overflow-y-auto">
+          <main className="relative min-w-0 flex-1 overflow-y-auto">
             <div className={cn("px-6 py-6", chrome.fillHeight && "h-full")}>{children}</div>
           </main>
         </div>
@@ -394,7 +394,7 @@ export function Layout({ children }: { children: ReactNode }) {
           />
         </aside>
 
-        <main className="min-w-0 flex-1 overflow-y-auto">
+        <main className="relative min-w-0 flex-1 overflow-y-auto">
           <div
             className={cn(
               "px-6 py-6",
