@@ -24,7 +24,7 @@
 # network.
 
 # ---- deps + build ----------------------------------------------------------
-FROM oven/bun:1.4.3-alpine AS build
+FROM oven/bun:1.4.5-alpine AS build
 
 WORKDIR /srv/kahuna
 
@@ -53,7 +53,7 @@ COPY tsconfig.base.json tsconfig.json biome.json ./
 RUN bun run build
 
 # ---- production dependencies ----------------------------------------------
-FROM oven/bun:1.4.3-alpine AS prod-deps
+FROM oven/bun:1.4.5-alpine AS prod-deps
 
 WORKDIR /srv/kahuna
 
@@ -82,7 +82,7 @@ RUN set -eux; \
         -exec rm -rf {} +
 
 # ---- runtime ---------------------------------------------------------------
-FROM oven/bun:1.4.3-alpine AS runtime
+FROM oven/bun:1.4.5-alpine AS runtime
 
 WORKDIR /srv/kahuna
 
