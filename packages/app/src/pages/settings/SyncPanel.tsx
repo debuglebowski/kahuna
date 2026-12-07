@@ -11,7 +11,7 @@ import {
   RefreshCw,
   RotateCcw,
 } from "lucide-react"
-import { useEffect, useState } from "react"
+import { useEffect, useRef, useState } from "react"
 import { Checkbox } from "@/components/ui/checkbox"
 import { Label } from "@/components/ui/label"
 import {
@@ -40,6 +40,7 @@ import { relativeTime } from "../../lib/activity"
 import {
   api,
   type FailedSyncJob,
+  type FieldKind,
   type SyncBinding,
   type SyncConflict,
   type SyncMapping,
@@ -306,6 +307,9 @@ function ResetDialog({
 
 const NONE = "__none"
 const DEFAULT = "__default"
+const NEW_FIELD = "__new"
+/** Source kinds a freshly created field can take as-is (and so always accept). */
+const CREATABLE: ReadonlySet<string> = new Set(["text", "number", "date", "enum", "user"])
 
 const SETUP_ERRORS: Record<string, string> = {
   PENDING_CHANGES: "Edits are still waiting to be pushed. Try again once they are synced.",
@@ -386,8 +390,13 @@ function MappingForm({
   const [dirty, setDirty] = useState(false)
   const concept = view.concepts.find((c) => c.id === conceptId) ?? null
 
-  // Switching concept: pre-fill each property onto the same-named field.
+  // Switching concept: pre-fill each property onto the same-named field. Keyed on
+  // the concept id alone — a refetch (e.g. after creating a field) must not
+  // re-run it and wipe the choices made so far.
+  const prefilledFor = useRef(conceptId)
   useEffect(() => {
+    if (prefilledFor.current === conceptId) return
+    prefilledFor.current = conceptId
     if (!concept || conceptId === view.conceptId) return
     const next: Record<string, string> = {}
     for (const s of view.source) {
@@ -414,6 +423,30 @@ function MappingForm({
   })
   const preview = useMutation({
     mutationFn: () => api.previewSyncMapping(view.bindingId, input),
+  })
+  // A property with no fitting field: create one on the target concept, named and
+  // typed after the property, then map onto it. The field exists right away (it is
+  // the concept's, not the mapping's) — only the mapping waits for Save.
+  const createField = useMutation({
+    mutationFn: async (s: SyncMapping["source"][number]) => {
+      if (!concept) throw new Error("Choose a concept first")
+      const clash = concept.fields.some(
+        (f) => f.name.trim().toLowerCase() === s.name.trim().toLowerCase(),
+      )
+      const field = (await api.addField({
+        conceptId: concept.id,
+        name: clash ? `${s.name} (${view.connectorLabel})` : s.name,
+        kind: s.kind as FieldKind,
+        config: s.kind === "enum" ? { options: [...(s.options ?? [])] } : undefined,
+      })) as { id: string }
+      await qc.invalidateQueries({ queryKey: ["sync", "mapping", view.bindingId] })
+      return { key: s.key, fieldId: field.id }
+    },
+    onSuccess: ({ key, fieldId }) => {
+      setFieldMap((m) => ({ ...m, [key]: fieldId }))
+      setDirty(true)
+      preview.reset()
+    },
   })
   const edit =
     <T,>(set: (v: T) => void) =>
@@ -490,14 +523,17 @@ function MappingForm({
                   <ArrowRight className="size-4 shrink-0 text-muted-foreground" />
                   <Select
                     value={fieldMap[s.key] ?? NONE}
-                    onValueChange={edit((v: string) =>
-                      setFieldMap((m) => {
-                        const next = { ...m }
-                        if (v === NONE) delete next[s.key]
-                        else next[s.key] = v
-                        return next
-                      }),
-                    )}
+                    disabled={createField.isPending}
+                    onValueChange={(v: string) => {
+                      if (v === NEW_FIELD) createField.mutate(s)
+                      else
+                        edit(setFieldMap)((m: Record<string, string>) => {
+                          const next = { ...m }
+                          if (v === NONE) delete next[s.key]
+                          else next[s.key] = v
+                          return next
+                        })
+                    }}
                   >
                     <SelectTrigger aria-label={`Field for ${s.name}`} className="flex-1">
                       <SelectValue />
@@ -510,6 +546,9 @@ function MappingForm({
                           {f.required ? " *" : ""}
                         </SelectItem>
                       ))}
+                      {admin && CREATABLE.has(s.kind) && (
+                        <SelectItem value={NEW_FIELD}>+ New field “{s.name}”</SelectItem>
+                      )}
                     </SelectContent>
                   </Select>
                 </div>
@@ -554,8 +593,10 @@ function MappingForm({
       {preview.data && <PreviewTable rows={preview.data} />}
 
       <div className="flex items-center gap-3">
-        {(save.error || preview.error) && (
-          <p className="text-sm text-destructive">{setupError(save.error ?? preview.error)}</p>
+        {(save.error || preview.error || createField.error) && (
+          <p className="text-sm text-destructive">
+            {setupError(save.error ?? preview.error ?? createField.error)}
+          </p>
         )}
         {save.isSuccess && !dirty && <p className="text-sm text-muted-foreground">Saved.</p>}
         <div className="ml-auto flex items-center gap-2">
