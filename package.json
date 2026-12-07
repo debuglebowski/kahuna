@@ -16,6 +16,7 @@
     "serve": "bun run --cwd packages/app serve",
     "health": "bun run --cwd packages/app health",
     "seed": "bun run --cwd packages/app seed",
+    "dev:dataset": "bun run --cwd packages/app dev:dataset",
     "bootstrap": "bun run --cwd packages/app bootstrap",
     "typecheck": "tsc -p packages/contract && tsc -p packages/app && tsc -p packages/cli",
     "check:imports": "bun run --cwd packages/app check:imports",

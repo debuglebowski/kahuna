@@ -11,6 +11,7 @@
     "serve": "bun server/index.ts",
     "health": "bun server/health.ts",
     "seed": "bun server/seed/run.ts",
+    "dev:dataset": "bun scripts/dev-dataset.ts",
     "bootstrap": "bun scripts/bootstrap.ts",
     "typecheck": "tsc -p .",
     "test": "vitest run",
