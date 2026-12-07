@@ -355,6 +355,7 @@ function MappingSection({
       key={`${v.conceptId}|${v.configured}|${v.matchKey}|${JSON.stringify(v.fieldMap)}`}
       view={v}
       admin={admin}
+      twoWay={binding.mode === "two_way"}
       onDirty={onDirty}
     />
   )
@@ -369,10 +370,13 @@ function MappingSection({
 function MappingForm({
   view,
   admin,
+  twoWay,
   onDirty,
 }: {
   view: SyncMapping
   admin: boolean
+  /** Tag pushable properties only while the object actually syncs both ways. */
+  twoWay: boolean
   onDirty: (dirty: boolean) => void
 }) {
   const qc = useQueryClient()
@@ -479,7 +483,7 @@ function MappingForm({
                 <div key={s.key} className="flex items-center gap-3 text-sm">
                   <span className="w-40 shrink-0 truncate">
                     {s.name}
-                    {s.writable && (
+                    {twoWay && s.writable && (
                       <span className="ml-1 text-xs text-muted-foreground">(two-way)</span>
                     )}
                   </span>
