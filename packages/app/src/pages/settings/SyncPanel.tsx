@@ -32,6 +32,7 @@ import {
   ConfirmDialog,
   Field,
   FilterInput,
+  Modal,
   Spinner,
   TabBar,
   TabBarItem,
@@ -49,6 +50,7 @@ import {
   type SyncRemoteItem,
   type SyncScope,
 } from "../../lib/api"
+import { FieldForm, type FieldFormValue } from "./FieldForm"
 import { Feedback } from "./parts"
 import { useIsAdmin } from "./SettingsLayout"
 
@@ -308,8 +310,16 @@ function ResetDialog({
 const NONE = "__none"
 const DEFAULT = "__default"
 const NEW_FIELD = "__new"
-/** Source kinds a freshly created field can take as-is (and so always accept). */
-const CREATABLE: ReadonlySet<string> = new Set(["text", "number", "date", "enum", "user"])
+/** Field kinds a new field may take for each source kind — exactly what the
+ *  mapping accepts (an enum also fits plain text). Absent = can't create one. */
+const KINDS_FOR: Record<string, ReadonlyArray<FieldKind>> = {
+  text: ["text"],
+  enum: ["enum", "text"],
+  number: ["number"],
+  date: ["date"],
+  user: ["user"],
+}
+type SourceProp = SyncMapping["source"][number]
 
 const SETUP_ERRORS: Record<string, string> = {
   PENDING_CHANGES: "Edits are still waiting to be pushed. Try again once they are synced.",
@@ -424,30 +434,45 @@ function MappingForm({
   const preview = useMutation({
     mutationFn: () => api.previewSyncMapping(view.bindingId, input),
   })
-  // A property with no fitting field: create one on the target concept, named and
-  // typed after the property, then map onto it. The field exists right away (it is
-  // the concept's, not the mapping's) — only the mapping waits for Save.
+  // A property with no fitting field: "+ New field" opens the ordinary field form,
+  // prefilled from the property, on the target concept. The field exists once
+  // created (it is the concept's, not the mapping's) — only the mapping waits for Save.
+  const [newFor, setNewFor] = useState<SourceProp | null>(null)
   const createField = useMutation({
-    mutationFn: async (s: SyncMapping["source"][number]) => {
+    mutationFn: async ({ s, v }: { s: SourceProp; v: FieldFormValue }) => {
       if (!concept) throw new Error("Choose a concept first")
-      const clash = concept.fields.some(
-        (f) => f.name.trim().toLowerCase() === s.name.trim().toLowerCase(),
-      )
-      const field = (await api.addField({
-        conceptId: concept.id,
-        name: clash ? `${s.name} (${view.connectorLabel})` : s.name,
-        kind: s.kind as FieldKind,
-        config: s.kind === "enum" ? { options: [...(s.options ?? [])] } : undefined,
-      })) as { id: string }
+      const field = (await api.addField({ conceptId: concept.id, ...v })) as { id: string }
       await qc.invalidateQueries({ queryKey: ["sync", "mapping", view.bindingId] })
+      // The form allows settings the mapping refuses (a list field, an enum missing
+      // some of the property's options): created, but say why it isn't mapped.
+      const fresh = qc.getQueryData<SyncMapping>(["sync", "mapping", view.bindingId])
+      const fits = fresh?.concepts
+        .find((c) => c.id === concept.id)
+        ?.fields.find((f) => f.id === field.id)
+        ?.accepts.includes(s.key)
+      if (!fits)
+        throw new Error(
+          `Created "${v.name}", but it can't hold ${s.name} values — so it isn't mapped.`,
+        )
       return { key: s.key, fieldId: field.id }
     },
     onSuccess: ({ key, fieldId }) => {
+      setNewFor(null)
       setFieldMap((m) => ({ ...m, [key]: fieldId }))
       setDirty(true)
       preview.reset()
     },
   })
+  const defaultsFor = (s: SourceProp) => {
+    const clash = concept?.fields.some(
+      (f) => f.name.trim().toLowerCase() === s.name.trim().toLowerCase(),
+    )
+    return {
+      name: clash ? `${s.name} (${view.connectorLabel})` : s.name,
+      kind: s.kind as FieldKind,
+      config: s.kind === "enum" ? { options: [...(s.options ?? [])] } : undefined,
+    }
+  }
   const edit =
     <T,>(set: (v: T) => void) =>
     (v: T) => {
@@ -465,159 +490,175 @@ function MappingForm({
   }, [dirty, onDirty])
 
   return (
-    <form
-      className="space-y-4"
-      onSubmit={(e) => {
-        e.preventDefault()
-        save.mutate()
-      }}
-    >
-      <Field
-        label="Import into"
-        hint={admin ? undefined : "Importing into one of the org's concepts is up to an admin."}
+    <>
+      <form
+        className="space-y-4"
+        onSubmit={(e) => {
+          e.preventDefault()
+          save.mutate()
+        }}
       >
-        <Select value={conceptId} onValueChange={edit(setConceptId)} disabled={!admin}>
-          <SelectTrigger aria-label="Target concept">
-            <SelectValue />
-          </SelectTrigger>
-          <SelectContent>
-            {/* The connector's own concept vs. the org's — the two behave differently
+        <Field
+          label="Import into"
+          hint={admin ? undefined : "Importing into one of the org's concepts is up to an admin."}
+        >
+          <Select value={conceptId} onValueChange={edit(setConceptId)} disabled={!admin}>
+            <SelectTrigger aria-label="Target concept">
+              <SelectValue />
+            </SelectTrigger>
+            <SelectContent>
+              {/* The connector's own concept vs. the org's — the two behave differently
                 (managed + every property, vs. yours + only what you map). */}
-            <SelectGroup>
-              <SelectLabel>Managed by {view.connectorLabel}</SelectLabel>
-              <SelectItem value={DEFAULT}>{view.defaultConceptName}</SelectItem>
-            </SelectGroup>
-            {view.concepts.length > 0 && (
-              <SelectGroup className="mt-2">
-                <SelectLabel>Your concepts</SelectLabel>
-                {view.concepts.map((c) => (
-                  <SelectItem key={c.id} value={c.id}>
-                    {c.name}
-                  </SelectItem>
-                ))}
+              <SelectGroup>
+                <SelectLabel>Managed by {view.connectorLabel}</SelectLabel>
+                <SelectItem value={DEFAULT}>{view.defaultConceptName}</SelectItem>
               </SelectGroup>
-            )}
-          </SelectContent>
-        </Select>
-      </Field>
+              {view.concepts.length > 0 && (
+                <SelectGroup className="mt-2">
+                  <SelectLabel>Your concepts</SelectLabel>
+                  {view.concepts.map((c) => (
+                    <SelectItem key={c.id} value={c.id}>
+                      {c.name}
+                    </SelectItem>
+                  ))}
+                </SelectGroup>
+              )}
+            </SelectContent>
+          </Select>
+        </Field>
 
-      {concept ? (
-        <>
-          <div className="space-y-2">
-            <div className="text-sm font-medium">Properties</div>
-            {view.source.map((s) => {
-              const options = concept.fields.filter((f) => f.accepts.includes(s.key))
-              const taken = new Set(
-                Object.entries(fieldMap)
-                  .filter(([k]) => k !== s.key)
-                  .map(([, id]) => id),
-              )
-              return (
-                <div key={s.key} className="flex items-center gap-3 text-sm">
-                  <span className="w-40 shrink-0 truncate">
-                    {s.name}
-                    {twoWay && s.writable && (
-                      <span className="ml-1 text-xs text-muted-foreground">(two-way)</span>
-                    )}
-                  </span>
-                  <ArrowRight className="size-4 shrink-0 text-muted-foreground" />
-                  <Select
-                    value={fieldMap[s.key] ?? NONE}
-                    disabled={createField.isPending}
-                    onValueChange={(v: string) => {
-                      if (v === NEW_FIELD) createField.mutate(s)
-                      else
-                        edit(setFieldMap)((m: Record<string, string>) => {
-                          const next = { ...m }
-                          if (v === NONE) delete next[s.key]
-                          else next[s.key] = v
-                          return next
-                        })
-                    }}
-                  >
-                    <SelectTrigger aria-label={`Field for ${s.name}`} className="flex-1">
-                      <SelectValue />
-                    </SelectTrigger>
-                    <SelectContent>
-                      <SelectItem value={NONE}>Don't import</SelectItem>
-                      {options.map((f) => (
-                        <SelectItem key={f.id} value={f.id} disabled={taken.has(f.id)}>
-                          {f.name}
-                          {f.required ? " *" : ""}
-                        </SelectItem>
-                      ))}
-                      {admin && CREATABLE.has(s.kind) && (
-                        <SelectItem value={NEW_FIELD}>+ New field “{s.name}”</SelectItem>
+        {concept ? (
+          <>
+            <div className="space-y-2">
+              <div className="text-sm font-medium">Properties</div>
+              {view.source.map((s) => {
+                const options = concept.fields.filter((f) => f.accepts.includes(s.key))
+                const taken = new Set(
+                  Object.entries(fieldMap)
+                    .filter(([k]) => k !== s.key)
+                    .map(([, id]) => id),
+                )
+                return (
+                  <div key={s.key} className="flex items-center gap-3 text-sm">
+                    <span className="w-40 shrink-0 truncate">
+                      {s.name}
+                      {twoWay && s.writable && (
+                        <span className="ml-1 text-xs text-muted-foreground">(two-way)</span>
                       )}
-                    </SelectContent>
-                  </Select>
-                </div>
-              )
-            })}
-          </div>
-          <Field
-            label="Match existing records by"
-            hint="A record whose field already holds the same value (case-insensitive) is linked instead of duplicated."
-          >
-            <Select value={matchKey} onValueChange={edit(setMatchKey)}>
-              <SelectTrigger aria-label="Match key">
-                <SelectValue />
-              </SelectTrigger>
-              <SelectContent>
-                <SelectItem value={NONE}>Don't match — always create</SelectItem>
-                {mappedKeys.map((s) => (
-                  <SelectItem key={s.key} value={s.key}>
-                    {s.name}
-                  </SelectItem>
-                ))}
-              </SelectContent>
-            </Select>
-          </Field>
-          <p className="text-xs text-muted-foreground">
-            Mapped fields are kept in sync on linked records (read-only unless two-way). Other
-            fields and records stay yours. A record deleted in {view.connectorLabel} is unlinked,
-            not archived.
-          </p>
-        </>
-      ) : (
-        <p className="text-sm text-muted-foreground">
-          Every property, in a concept {view.connectorLabel} manages (read-only unless two-way).
-        </p>
-      )}
-      {changingConcept && view.conceptId !== null && (
-        <p className="text-xs text-amber-600">
-          Records already synced stay where they are; syncing starts over in the new place.
-        </p>
-      )}
-
-      {preview.data && <PreviewTable rows={preview.data} />}
-
-      <div className="flex items-center gap-3">
-        {(save.error || preview.error || createField.error) && (
-          <p className="text-sm text-destructive">
-            {setupError(save.error ?? preview.error ?? createField.error)}
+                    </span>
+                    <ArrowRight className="size-4 shrink-0 text-muted-foreground" />
+                    <Select
+                      value={fieldMap[s.key] ?? NONE}
+                      onValueChange={(v: string) => {
+                        if (v === NEW_FIELD) {
+                          createField.reset()
+                          setNewFor(s)
+                        } else
+                          edit(setFieldMap)((m: Record<string, string>) => {
+                            const next = { ...m }
+                            if (v === NONE) delete next[s.key]
+                            else next[s.key] = v
+                            return next
+                          })
+                      }}
+                    >
+                      <SelectTrigger aria-label={`Field for ${s.name}`} className="flex-1">
+                        <SelectValue />
+                      </SelectTrigger>
+                      <SelectContent>
+                        <SelectItem value={NONE}>Don't import</SelectItem>
+                        {options.map((f) => (
+                          <SelectItem key={f.id} value={f.id} disabled={taken.has(f.id)}>
+                            {f.name}
+                            {f.required ? " *" : ""}
+                          </SelectItem>
+                        ))}
+                        {admin && KINDS_FOR[s.kind] && (
+                          <SelectItem value={NEW_FIELD}>+ New field “{s.name}”</SelectItem>
+                        )}
+                      </SelectContent>
+                    </Select>
+                  </div>
+                )
+              })}
+            </div>
+            <Field
+              label="Match existing records by"
+              hint="A record whose field already holds the same value (case-insensitive) is linked instead of duplicated."
+            >
+              <Select value={matchKey} onValueChange={edit(setMatchKey)}>
+                <SelectTrigger aria-label="Match key">
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value={NONE}>Don't match — always create</SelectItem>
+                  {mappedKeys.map((s) => (
+                    <SelectItem key={s.key} value={s.key}>
+                      {s.name}
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+            </Field>
+            <p className="text-xs text-muted-foreground">
+              Mapped fields are kept in sync on linked records (read-only unless two-way). Other
+              fields and records stay yours. A record deleted in {view.connectorLabel} is unlinked,
+              not archived.
+            </p>
+          </>
+        ) : (
+          <p className="text-sm text-muted-foreground">
+            Every property, in a concept {view.connectorLabel} manages (read-only unless two-way).
           </p>
         )}
-        {save.isSuccess && !dirty && <p className="text-sm text-muted-foreground">Saved.</p>}
-        <div className="ml-auto flex items-center gap-2">
-          <Button
-            type="button"
-            variant="outline"
-            onClick={() => preview.mutate()}
-            disabled={preview.isPending || (!!concept && mappedKeys.length === 0)}
-          >
-            <Eye className="size-4" />
-            {preview.isPending ? "Loading…" : "Preview"}
-          </Button>
-          <Button
-            type="submit"
-            disabled={save.isPending || !canSave || (!!concept && mappedKeys.length === 0)}
-          >
-            {save.isPending ? "Saving..." : "Save"}
-          </Button>
+        {changingConcept && view.conceptId !== null && (
+          <p className="text-xs text-amber-600">
+            Records already synced stay where they are; syncing starts over in the new place.
+          </p>
+        )}
+
+        {preview.data && <PreviewTable rows={preview.data} />}
+
+        <div className="flex items-center gap-3">
+          {(save.error || preview.error) && (
+            <p className="text-sm text-destructive">{setupError(save.error ?? preview.error)}</p>
+          )}
+          {save.isSuccess && !dirty && <p className="text-sm text-muted-foreground">Saved.</p>}
+          <div className="ml-auto flex items-center gap-2">
+            <Button
+              type="button"
+              variant="outline"
+              onClick={() => preview.mutate()}
+              disabled={preview.isPending || (!!concept && mappedKeys.length === 0)}
+            >
+              <Eye className="size-4" />
+              {preview.isPending ? "Loading…" : "Preview"}
+            </Button>
+            <Button
+              type="submit"
+              disabled={save.isPending || !canSave || (!!concept && mappedKeys.length === 0)}
+            >
+              {save.isPending ? "Saving..." : "Save"}
+            </Button>
+          </div>
         </div>
-      </div>
-    </form>
+      </form>
+      {newFor && concept && (
+        <Modal title={`New field on ${concept.name}`} onClose={() => setNewFor(null)}>
+          <FieldForm
+            concepts={[]}
+            defaults={defaultsFor(newFor)}
+            kinds={KINDS_FOR[newFor.kind] ?? []}
+            onSubmit={(v) => createField.mutate({ s: newFor, v })}
+            onCancel={() => setNewFor(null)}
+            pending={createField.isPending}
+          />
+          {createField.error && (
+            <p className="mt-3 text-sm text-destructive">{setupError(createField.error)}</p>
+          )}
+        </Modal>
+      )}
+    </>
   )
 }
 

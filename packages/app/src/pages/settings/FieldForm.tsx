@@ -78,49 +78,59 @@ export interface FieldFormValue {
 export function FieldForm({
   concepts,
   initial,
+  defaults,
+  kinds = KINDS,
   onSubmit,
   onCancel,
   pending,
 }: {
   concepts: ReadonlyArray<Concept>
   initial?: FieldDef
+  /** Add mode: prefill (e.g. from an integration property). Ignored when editing. */
+  defaults?: {
+    readonly name?: string
+    readonly kind?: FieldKind
+    readonly icon?: string | null
+    readonly config?: FieldConfig
+  }
+  /** Kinds offered in add mode (default: every kind). */
+  kinds?: ReadonlyArray<FieldKind>
   onSubmit: (value: FieldFormValue) => void
   onCancel: () => void
   pending?: boolean
 }) {
   const editing = !!initial
-  const [name, setName] = useState(initial?.name ?? "")
-  const [icon, setIcon] = useState<string | null>(initial?.icon ?? null)
-  const [kind, setKind] = useState<FieldKind>(initial?.kind ?? "text")
-  const [optionsText, setOptionsText] = useState((initial?.config.options ?? []).join(", "))
+  const seed = initial ?? defaults
+  const [name, setName] = useState(seed?.name ?? "")
+  const [icon, setIcon] = useState<string | null>(seed?.icon ?? null)
+  const [kind, setKind] = useState<FieldKind>(seed?.kind ?? "text")
+  const [optionsText, setOptionsText] = useState((seed?.config?.options ?? []).join(", "))
   const [transitions, setTransitions] = useState<Record<string, string[]>>(() => {
-    const t = initial?.config.transitions ?? {}
+    const t = seed?.config?.transitions ?? {}
     return Object.fromEntries(Object.entries(t).map(([k, v]) => [k, [...v]]))
   })
-  const [target, setTarget] = useState(initial?.config.target ?? "")
+  const [target, setTarget] = useState(seed?.config?.target ?? "")
   const [cardinality, setCardinality] = useState<"one" | "many">(
-    initial?.config.cardinality ?? "many",
+    seed?.config?.cardinality ?? "many",
   )
-  const [inverseName, setInverseName] = useState(initial?.config.inverseName ?? "")
-  const [inversePluralName, setInversePluralName] = useState(
-    initial?.config.inversePluralName ?? "",
-  )
+  const [inverseName, setInverseName] = useState(seed?.config?.inverseName ?? "")
+  const [inversePluralName, setInversePluralName] = useState(seed?.config?.inversePluralName ?? "")
   const [computedKind, setComputedKind] = useState<"decay" | "momentum">(
-    initial?.config.computedKind ?? "decay",
+    seed?.config?.computedKind ?? "decay",
   )
   const [params, setParams] = useState<Record<string, string>>(() => {
-    const p = initial?.config.params ?? {}
+    const p = seed?.config?.params ?? {}
     return {
       forRelation: String(p.forRelation ?? ""),
       onRelation: String(p.onRelation ?? ""),
       dateField: String(p.dateField ?? ""),
     }
   })
-  const [multiple, setMultiple] = useState(initial?.config.multiple ?? false)
-  const [unique, setUnique] = useState(initial?.config.unique ?? false)
-  const [format, setFormat] = useState(initial?.config.format ?? "")
+  const [multiple, setMultiple] = useState(seed?.config?.multiple ?? false)
+  const [unique, setUnique] = useState(seed?.config?.unique ?? false)
+  const [format, setFormat] = useState(seed?.config?.format ?? "")
   const [requirement, setRequirement] = useState<Requirement>(
-    initial?.config.requirement ?? "optional",
+    seed?.config?.requirement ?? "optional",
   )
 
   const options = useMemo(
@@ -134,7 +144,7 @@ export function FieldForm({
 
   // Per-option display colors; any option without one gets a random default.
   const [optionColors, setOptionColors] = useState<Record<string, string>>(() => ({
-    ...(initial?.config.optionColors ?? {}),
+    ...(seed?.config?.optionColors ?? {}),
   }))
   useEffect(() => {
     setOptionColors((prev) => {
@@ -222,7 +232,7 @@ export function FieldForm({
               <SelectValue />
             </SelectTrigger>
             <SelectContent>
-              {KINDS.map((k) => (
+              {(editing ? KINDS : kinds).map((k) => (
                 <SelectItem key={k} value={k}>
                   {fieldKindLabel(k)}
                 </SelectItem>
