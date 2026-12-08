@@ -21,10 +21,10 @@ describe("kahuna seed", () => {
     )
     expect(names).toEqual([
       "Agreement",
-      "AgreementTemplate",
+      "Agreement Template",
       "Company",
-      "CompanyContact",
-      "CompanyNote",
+      "Contact",
+      "Note",
       "Policy",
       "Runbook",
     ])
@@ -39,7 +39,7 @@ describe("kahuna seed", () => {
         const concepts = yield* ConceptService
         const fieldSvc = yield* FieldService
         const company = yield* concepts.getByName("Company")
-        const template = yield* concepts.getByName("AgreementTemplate")
+        const template = yield* concepts.getByName("Agreement Template")
         const agreement = yield* concepts.getByName("Agreement")
         return {
           fields: yield* fieldSvc.listFields(agreement.id),
@@ -49,14 +49,14 @@ describe("kahuna seed", () => {
       }),
     )
     const byName = new Map(fields.map((f) => [f.name, f]))
-    expect(byName.get("for")?.kind).toBe("relation")
-    expect(byName.get("for")?.config.target).toBe(companyId)
-    expect(byName.get("based_on")?.config.target).toBe(templateId)
-    expect(byName.get("status")?.config.transitions?.draft).toContain("active")
-    expect(byName.get("owner")?.kind).toBe("user")
+    expect(byName.get("For")?.kind).toBe("relation")
+    expect(byName.get("For")?.config.target).toBe(companyId)
+    expect(byName.get("Based on")?.config.target).toBe(templateId)
+    expect(byName.get("Status")?.config.transitions?.draft).toContain("active")
+    expect(byName.get("Owner")?.kind).toBe("user")
   })
 
-  it("CompanyContact's reports_to is a self-referencing relation", async () => {
+  it("Contact's Reports to is a self-referencing relation", async () => {
     const org = randomUUID()
     await run(org, seedKahuna)
     const { reportsTo, contactId } = await run(
@@ -64,9 +64,9 @@ describe("kahuna seed", () => {
       Effect.gen(function* () {
         const concepts = yield* ConceptService
         const fieldSvc = yield* FieldService
-        const contact = yield* concepts.getByName("CompanyContact")
+        const contact = yield* concepts.getByName("Contact")
         const fs = yield* fieldSvc.listFields(contact.id)
-        return { reportsTo: fs.find((f) => f.name === "reports_to"), contactId: contact.id }
+        return { reportsTo: fs.find((f) => f.name === "Reports to"), contactId: contact.id }
       }),
     )
     expect(reportsTo?.kind).toBe("relation")
@@ -82,11 +82,40 @@ describe("kahuna seed", () => {
       Effect.gen(function* () {
         const concepts = yield* ConceptService
         const fieldSvc = yield* FieldService
-        const note = yield* concepts.getByName("CompanyNote")
+        const note = yield* concepts.getByName("Note")
         const fs = yield* fieldSvc.listFields(note.id)
-        return fs.find((f) => f.name === "author")
+        return fs.find((f) => f.name === "Author")
       }),
     )
     expect(author?.kind).toBe("user")
+  })
+
+  it("a re-seed adopts concepts + fields seeded under their former names", async () => {
+    const org = randomUUID()
+    // An org seeded before the rename: CompanyContact with a snake_case field.
+    await run(
+      org,
+      Effect.gen(function* () {
+        const concepts = yield* ConceptService
+        const fieldSvc = yield* FieldService
+        const legacy = yield* concepts.create({ name: "CompanyContact" })
+        yield* fieldSvc.addField({ conceptId: legacy.id, name: "email", kind: "text" })
+      }),
+    )
+    await run(org, seedKahuna)
+    const { names, contactFields } = await run(
+      org,
+      Effect.gen(function* () {
+        const concepts = yield* ConceptService
+        const fieldSvc = yield* FieldService
+        const all = yield* concepts.list()
+        const legacy = all.find((c) => c.name === "CompanyContact")!
+        const fs = yield* fieldSvc.listFields(legacy.id)
+        return { names: all.map((c) => c.name), contactFields: fs.map((f) => f.name) }
+      }),
+    )
+    expect(names).not.toContain("Contact") // no twin next to the legacy concept
+    expect(contactFields.filter((n) => n.toLowerCase() === "email")).toHaveLength(1)
+    expect(contactFields).toContain("Works at") // missing fields still filled
   })
 })

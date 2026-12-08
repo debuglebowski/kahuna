@@ -14,7 +14,12 @@ import type { Api } from "./transport.ts"
  * record for a month.
  */
 
-const norm = (s: string): string => s.trim().toLowerCase()
+/** Case, spaces, `_` and `-` don't count: `works_at`, `works-at` and "Works at" are one name. */
+const norm = (s: string): string =>
+  s
+    .trim()
+    .toLowerCase()
+    .replace(/[\s_-]+/g, "")
 
 /** Ambiguity is a failure with the answer in it — the ids you could have meant. */
 const ambiguous = (kind: string, name: string, options: ReadonlyArray<string>): CliError =>

@@ -37,6 +37,8 @@ export interface FieldSpec {
 
 export interface ConceptSpec {
   readonly name: string
+  /** Names this concept was seeded under before (so a re-seed finds it, not a twin). */
+  readonly formerNames?: ReadonlyArray<string>
   /** Optional plural display label; the sidebar prefers it over `name`. */
   readonly pluralName?: string
   readonly description?: string
@@ -57,12 +59,14 @@ export interface ConceptSpec {
  * validated against bauth_member at the app boundary). Inter-concept links are
  * `relation` fields whose `targetName` is resolved to a concept id at seed time:
  *
- *   CompanyContact -works_at->  Company
- *   CompanyContact -reports_to-> CompanyContact (self — org chart)
- *   CompanyNote    -about->     Company
- *   Agreement      -based_on->  AgreementTemplate
- *   Agreement      -for->       Company
- *   Agreement      -signed_by-> CompanyContact
+ *   Contact   -Works at->   Company
+ *   Contact   -Reports to-> Contact (self — org chart)
+ *   Note      -About->      Company
+ *   Agreement -Based on->   Agreement Template
+ *   Agreement -For->        Company
+ *   Agreement -Signed by->  Contact
+ *
+ * Field names are display labels (fields are keyed by id), in sentence case.
  */
 export const kahunaSpec: ReadonlyArray<ConceptSpec> = [
   {
@@ -71,45 +75,47 @@ export const kahunaSpec: ReadonlyArray<ConceptSpec> = [
     description: "A customer or counterparty — the hub of the graph.",
     icon: "🏢",
     color: "#3b82f6",
-    fields: [{ name: "name", kind: "text" }],
+    fields: [{ name: "Name", kind: "text" }],
   },
   {
-    name: "CompanyContact",
+    name: "Contact",
+    formerNames: ["CompanyContact"],
     pluralName: "Contacts",
     description: "A person at a company.",
     icon: "lucide:Contact",
     color: "#10b981",
     fields: [
-      { name: "name", kind: "text" },
-      { name: "email", kind: "text", config: { format: "email" }, icon: "✉️" },
+      { name: "Name", kind: "text" },
+      { name: "Email", kind: "text", config: { format: "email" }, icon: "✉️" },
       {
-        name: "works_at",
+        name: "Works at",
         kind: "relation",
         targetName: "Company",
         config: { cardinality: "one" },
         icon: "🏢",
       },
       {
-        name: "reports_to",
+        name: "Reports to",
         kind: "relation",
-        targetName: "CompanyContact",
+        targetName: "Contact",
         config: { cardinality: "one" },
         icon: "lucide:Network",
       },
     ],
   },
   {
-    name: "CompanyNote",
+    name: "Note",
+    formerNames: ["CompanyNote"],
     pluralName: "Notes",
     description: "A freeform note about a company.",
     icon: "📝",
     color: "#f59e0b",
     fields: [
-      { name: "body", kind: "text" },
-      { name: "noted_on", kind: "date", icon: "📅" },
-      { name: "author", kind: "user", icon: "👤" },
+      { name: "Body", kind: "text" },
+      { name: "Noted on", kind: "date", icon: "📅" },
+      { name: "Author", kind: "user", icon: "👤" },
       {
-        name: "about",
+        name: "About",
         kind: "relation",
         targetName: "Company",
         config: { cardinality: "one" },
@@ -117,25 +123,26 @@ export const kahunaSpec: ReadonlyArray<ConceptSpec> = [
     ],
   },
   {
-    name: "AgreementTemplate",
+    name: "Agreement Template",
+    formerNames: ["AgreementTemplate"],
     pluralName: "Agreement Templates",
     description: "A master template that agreements are executed from.",
     icon: "📋",
     color: "#8b5cf6",
     fields: [
-      { name: "name", kind: "text" },
-      { name: "doc_type", kind: "enum", config: { options: ["msa", "dpa", "nda", "sow"] } },
+      { name: "Name", kind: "text" },
+      { name: "Doc type", kind: "enum", config: { options: ["msa", "dpa", "nda", "sow"] } },
       {
-        name: "status",
+        name: "Status",
         kind: "enum",
         config: {
           options: ["draft", "active", "deprecated"],
           transitions: { draft: ["active"], active: ["deprecated"], deprecated: [] },
         },
       },
-      { name: "version", kind: "number" },
-      { name: "owner", kind: "user", icon: "👤" },
-      { name: "body", kind: "file", icon: "📎" },
+      { name: "Version", kind: "number" },
+      { name: "Owner", kind: "user", icon: "👤" },
+      { name: "Body", kind: "file", icon: "📎" },
     ],
   },
   {
@@ -145,9 +152,9 @@ export const kahunaSpec: ReadonlyArray<ConceptSpec> = [
     icon: "lucide:FileText",
     color: "#6366f1",
     fields: [
-      { name: "title", kind: "text" },
+      { name: "Title", kind: "text" },
       {
-        name: "status",
+        name: "Status",
         kind: "enum",
         config: {
           options: ["draft", "active", "expired", "terminated"],
@@ -159,27 +166,27 @@ export const kahunaSpec: ReadonlyArray<ConceptSpec> = [
           },
         },
       },
-      { name: "effective_date", kind: "date", icon: "📅" },
-      { name: "expiry_date", kind: "date", icon: "📅" },
-      { name: "version", kind: "number" },
-      { name: "owner", kind: "user", icon: "👤" },
-      { name: "file", kind: "file", icon: "📎" },
+      { name: "Effective date", kind: "date", icon: "📅" },
+      { name: "Expiry date", kind: "date", icon: "📅" },
+      { name: "Version", kind: "number" },
+      { name: "Owner", kind: "user", icon: "👤" },
+      { name: "File", kind: "file", icon: "📎" },
       {
-        name: "based_on",
+        name: "Based on",
         kind: "relation",
-        targetName: "AgreementTemplate",
+        targetName: "Agreement Template",
         config: { cardinality: "one" },
       },
       {
-        name: "for",
+        name: "For",
         kind: "relation",
         targetName: "Company",
         config: { cardinality: "one" },
       },
       {
-        name: "signed_by",
+        name: "Signed by",
         kind: "relation",
-        targetName: "CompanyContact",
+        targetName: "Contact",
         config: { cardinality: "one" },
       },
     ],
@@ -191,14 +198,14 @@ export const kahunaSpec: ReadonlyArray<ConceptSpec> = [
     icon: "🛡️",
     color: "#f43f5e",
     fields: [
-      { name: "title", kind: "text" },
+      { name: "Title", kind: "text" },
       {
-        name: "category",
+        name: "Category",
         kind: "enum",
         config: { options: ["security", "privacy", "hr", "finance"] },
       },
       {
-        name: "status",
+        name: "Status",
         kind: "enum",
         config: {
           options: ["draft", "review", "approved", "published", "archived"],
@@ -211,12 +218,12 @@ export const kahunaSpec: ReadonlyArray<ConceptSpec> = [
           },
         },
       },
-      { name: "version", kind: "number" },
-      { name: "effective_date", kind: "date" },
-      { name: "review_due", kind: "date" },
-      { name: "owner", kind: "user" },
-      { name: "approved_by", kind: "user" },
-      { name: "file", kind: "file" },
+      { name: "Version", kind: "number" },
+      { name: "Effective date", kind: "date" },
+      { name: "Review due", kind: "date" },
+      { name: "Owner", kind: "user" },
+      { name: "Approved by", kind: "user" },
+      { name: "File", kind: "file" },
     ],
   },
   {
@@ -226,14 +233,14 @@ export const kahunaSpec: ReadonlyArray<ConceptSpec> = [
     icon: "lucide:BookOpen",
     color: "#14b8a6",
     fields: [
-      { name: "title", kind: "text" },
+      { name: "Title", kind: "text" },
       {
-        name: "category",
+        name: "Category",
         kind: "enum",
         config: { options: ["incident", "onboarding", "deploy", "support"] },
       },
       {
-        name: "status",
+        name: "Status",
         kind: "enum",
         config: {
           options: ["draft", "review", "published", "archived"],
@@ -245,9 +252,9 @@ export const kahunaSpec: ReadonlyArray<ConceptSpec> = [
           },
         },
       },
-      { name: "review_due", kind: "date" },
-      { name: "owner", kind: "user" },
-      { name: "file", kind: "file" },
+      { name: "Review due", kind: "date" },
+      { name: "Owner", kind: "user" },
+      { name: "File", kind: "file" },
     ],
   },
 ]

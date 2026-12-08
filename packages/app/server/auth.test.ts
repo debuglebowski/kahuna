@@ -100,7 +100,7 @@ describe("tier 0 (BetterAuth) + scoping", () => {
         const recordVersions = yield* RecordService
         const agreement = yield* concepts.getByName("Agreement")
         const fs = yield* fieldSvc.listFields(agreement.id)
-        const statusId = fs.find((f) => f.name === "status")!.id
+        const statusId = fs.find((f) => f.name === "Status")!.id
         const inst = yield* recordVersions.create({
           conceptId: agreement.id,
           fields: { [statusId]: "draft" },

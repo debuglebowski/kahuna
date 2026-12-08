@@ -11,19 +11,32 @@ import {
 import { conceptDashboardSeed } from "../use-cases"
 import { type ConceptSpec, defaultTaskPriorities, defaultTaskStatuses, kahunaSpec } from "./spec"
 
-/** Get a concept by name, creating it if absent (idempotent). */
+/** A name's identity for matching: case, spaces, `_` and `-` don't count, so a field
+ *  seeded as `works_at` is the same field as today's "Works at". */
+export const nameKey = (name: string): string =>
+  name
+    .trim()
+    .toLowerCase()
+    .replace(/[\s_-]+/g, "")
+
+/** Get a concept by name — or a name it was seeded under before — creating it if
+ *  absent (idempotent). */
 const ensureConcept = (concepts: ConceptService["Service"], spec: ConceptSpec) =>
-  concepts.getByName(spec.name).pipe(
-    Effect.catchTag("ConceptNotFound", () =>
-      concepts.create({
-        name: spec.name,
-        pluralName: spec.pluralName,
-        description: spec.description,
-        icon: spec.icon,
-        color: spec.color,
-      }),
-    ),
-  )
+  Effect.gen(function* () {
+    for (const name of [spec.name, ...(spec.formerNames ?? [])]) {
+      const found = yield* concepts
+        .getByName(name)
+        .pipe(Effect.catchTag("ConceptNotFound", () => Effect.succeed(null)))
+      if (found) return found
+    }
+    return yield* concepts.create({
+      name: spec.name,
+      pluralName: spec.pluralName,
+      description: spec.description,
+      icon: spec.icon,
+      color: spec.color,
+    })
+  })
 
 /**
  * Seed the Kahuna concepts + fields for the current org (OrgContext).
@@ -76,7 +89,7 @@ export const seedKahuna = Effect.gen(function* () {
   const existingDashboards = yield* dashboards.list()
   const dashNames = new Set(existingDashboards.map((d) => d.name))
   for (const spec of kahunaSpec) {
-    if (dashNames.has(spec.name)) continue
+    if ([spec.name, ...(spec.formerNames ?? [])].some((n) => dashNames.has(n))) continue
     yield* dashboards.create({
       name: spec.name,
       icon: spec.icon ?? null,
@@ -88,9 +101,9 @@ export const seedKahuna = Effect.gen(function* () {
   for (const spec of kahunaSpec) {
     const conceptId = idByName.get(spec.name)!
     const existing = yield* fields.listFields(conceptId)
-    const have = new Set(existing.map((f) => f.name))
+    const have = new Set(existing.map((f) => nameKey(f.name)))
     for (const field of spec.fields) {
-      if (have.has(field.name)) continue
+      if (have.has(nameKey(field.name))) continue
       const config =
         field.kind === "relation" && field.targetName
           ? { ...(field.config ?? {}), target: idByName.get(field.targetName) }

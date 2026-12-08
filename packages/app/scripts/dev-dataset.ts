@@ -2,7 +2,7 @@ import "../server/env" // repo-root .env before the engine reads DATABASE_URL
 import { Effect } from "effect"
 import { ConceptService, DashboardService, FieldService, RecordService } from "#engine"
 import { runEngineOrThrow, systemScope } from "../server/runtime"
-import { seedKahuna } from "../server/seed/seed"
+import { nameKey, seedKahuna } from "../server/seed/seed"
 import { kahunaSpec } from "../server/seed/spec"
 import {
   addField,
@@ -13,21 +13,23 @@ import {
   listRecords,
   setConceptTitleField,
   updateConcept,
+  updateField,
 } from "../server/use-cases"
 
 /**
  * DEV ONLY: `bun scripts/dev-dataset.ts <orgId> [actorUserId]`
  *
  * Shapes an org into something you can point the integrations at:
- *   - runs the product seed on a bare org so the base concepts exist
+ *   - runs the product seed (idempotent) so the base concepts exist
  *   - purges `CliBulk*` concepts left by `verify-cli`
- *   - renames CompanyContact → Contact, CompanyNote → Note
+ *   - brings names up to date: concepts seeded under a former name
+ *     (CompanyContact → Contact, …) and snake_case fields (`works_at` → "Works at")
  *   - gives Company / Contact a field per Zero/Apollo/Clay attribute, adds Deal
  *     (Zero deals) and Meeting (Google Calendar events)
  *   - seeds a small, linked sample graph — once (skipped if Company has records)
  *
- * Concepts are found by their immutable slug, fields by name, so re-running only
- * fills gaps. Every write goes through the use-cases (event-sourced), never SQL.
+ * Concepts are found by their immutable slug, fields by `nameKey` (case, spaces
+ * and `_` ignored), so re-running only fills gaps. Every write goes through the use-cases (event-sourced), never SQL.
  * `actorUserId` should be an org member: records/notes get it as owner/author.
  */
 
@@ -68,17 +70,17 @@ const MODEL: ReadonlyArray<ConceptDef> = [
     description: "A customer or counterparty — the hub of the graph.",
     icon: "🏢",
     color: "#3b82f6",
-    title: "name",
+    title: "Name",
     fields: [
-      { name: "name", kind: "text" },
-      { name: "domain", kind: "text", icon: "lucide:Globe" },
-      { name: "website", kind: "text", icon: "lucide:Link" },
-      { name: "linkedin", kind: "text", icon: "lucide:Linkedin" },
-      { name: "description", kind: "text" },
-      { name: "industry", kind: "text" },
-      { name: "employees", kind: "number", icon: "lucide:Users" },
-      { name: "city", kind: "text" },
-      { name: "country", kind: "text" },
+      { name: "Name", kind: "text" },
+      { name: "Domain", kind: "text", icon: "lucide:Globe" },
+      { name: "Website", kind: "text", icon: "lucide:Link" },
+      { name: "LinkedIn", kind: "text", icon: "lucide:Linkedin" },
+      { name: "Description", kind: "text" },
+      { name: "Industry", kind: "text" },
+      { name: "Employees", kind: "number", icon: "lucide:Users" },
+      { name: "City", kind: "text" },
+      { name: "Country", kind: "text" },
     ],
   },
   {
@@ -88,17 +90,17 @@ const MODEL: ReadonlyArray<ConceptDef> = [
     description: "A person at a company.",
     icon: "lucide:Contact",
     color: "#10b981",
-    title: "name",
+    title: "Name",
     fields: [
-      { name: "name", kind: "text" },
-      { name: "email", kind: "text", format: "email", icon: "✉️" },
-      { name: "job_title", kind: "text" },
-      { name: "phone", kind: "text", icon: "lucide:Phone" },
-      { name: "linkedin", kind: "text", icon: "lucide:Linkedin" },
-      { name: "city", kind: "text" },
-      { name: "country", kind: "text" },
-      { name: "works_at", kind: "relation", target: "company", icon: "🏢" },
-      { name: "reports_to", kind: "relation", target: "companycontact", icon: "lucide:Network" },
+      { name: "Name", kind: "text" },
+      { name: "Email", kind: "text", format: "email", icon: "✉️" },
+      { name: "Job title", kind: "text" },
+      { name: "Phone", kind: "text", icon: "lucide:Phone" },
+      { name: "LinkedIn", kind: "text", icon: "lucide:Linkedin" },
+      { name: "City", kind: "text" },
+      { name: "Country", kind: "text" },
+      { name: "Works at", kind: "relation", target: "company", icon: "🏢" },
+      { name: "Reports to", kind: "relation", target: "companycontact", icon: "lucide:Network" },
     ],
   },
   {
@@ -108,16 +110,16 @@ const MODEL: ReadonlyArray<ConceptDef> = [
     description: "A sales opportunity with a company.",
     icon: "lucide:Handshake",
     color: "#f97316",
-    title: "name",
+    title: "Name",
     fields: [
-      { name: "name", kind: "text" },
-      { name: "stage", kind: "text" },
-      { name: "stage_type", kind: "enum", options: ["lead", "in-progress", "won", "lost"] },
-      { name: "value", kind: "number", icon: "lucide:DollarSign" },
-      { name: "confidence", kind: "number" },
-      { name: "close_date", kind: "date", icon: "📅" },
-      { name: "owner", kind: "user", icon: "👤" },
-      { name: "company", kind: "relation", target: "company", icon: "🏢" },
+      { name: "Name", kind: "text" },
+      { name: "Stage", kind: "text" },
+      { name: "Stage type", kind: "enum", options: ["lead", "in-progress", "won", "lost"] },
+      { name: "Value", kind: "number", icon: "lucide:DollarSign" },
+      { name: "Confidence", kind: "number" },
+      { name: "Close date", kind: "date", icon: "📅" },
+      { name: "Owner", kind: "user", icon: "👤" },
+      { name: "Company", kind: "relation", target: "company", icon: "🏢" },
     ],
   },
   {
@@ -127,7 +129,7 @@ const MODEL: ReadonlyArray<ConceptDef> = [
     description: "A freeform note about a company.",
     icon: "📝",
     color: "#f59e0b",
-    title: "body",
+    title: "Body",
     fields: [],
   },
   {
@@ -137,13 +139,13 @@ const MODEL: ReadonlyArray<ConceptDef> = [
     description: "A calendar event.",
     icon: "lucide:CalendarDays",
     color: "#8b5cf6",
-    title: "title",
+    title: "Title",
     fields: [
-      { name: "title", kind: "text" },
-      { name: "starts_at", kind: "date" },
-      { name: "ends_at", kind: "date" },
-      { name: "location", kind: "text", icon: "lucide:MapPin" },
-      { name: "company", kind: "relation", target: "company", icon: "🏢" },
+      { name: "Title", kind: "text" },
+      { name: "Starts at", kind: "date" },
+      { name: "Ends at", kind: "date" },
+      { name: "Location", kind: "text", icon: "lucide:MapPin" },
+      { name: "Company", kind: "relation", target: "company", icon: "🏢" },
     ],
   },
 ]
@@ -163,10 +165,7 @@ interface FieldRow {
 const program = Effect.gen(function* () {
   const log: string[] = []
   const concepts = yield* ConceptService
-  // Product seed only for a bare org: it matches concepts by NAME, so after the
-  // renames below a second run would resurrect CompanyContact/CompanyNote.
-  const before = (yield* concepts.list({ includeArchived: true })) as ReadonlyArray<ConceptRow>
-  if (!before.some((c) => c.slug === "company")) yield* seedKahuna
+  yield* seedKahuna
 
   const fieldsSvc = yield* FieldService
   const records = yield* RecordService
@@ -201,13 +200,53 @@ const program = Effect.gen(function* () {
       icon: def.icon,
       color: def.color,
     })
+    // The seed named the concept's dashboard after it; follow the rename.
     if (oldName !== def.name) {
       log.push(`renamed ${oldName} → ${def.name}`)
-      // The seed named the concept's dashboard after it; follow the rename.
       for (const d of yield* dashboards.list())
         if (d.name === oldName) yield* dashboards.update({ id: d.id, name: def.name })
     }
     bySlug.set(def.slug, { ...c, name: def.name })
+  }
+  const followRename = (from: string, to: string) =>
+    Effect.gen(function* () {
+      log.push(`renamed ${from} → ${to}`)
+      for (const d of yield* dashboards.list())
+        if (d.name === from) yield* dashboards.update({ id: d.id, name: to })
+    })
+  // Product-seed concepts still under a former name (the seed finds them by it).
+  const labelsOf = new Map<string, ReadonlyArray<string>>() // concept id → field labels
+  for (const spec of kahunaSpec) {
+    const c = all.find((x) => [spec.name, ...(spec.formerNames ?? [])].includes(x.name))
+    if (!c) continue
+    labelsOf.set(
+      c.id,
+      spec.fields.map((f) => f.name),
+    )
+    if (c.name === spec.name || [...bySlug.values()].some((b) => b.id === c.id)) continue
+    yield* updateConcept(c.id, { name: spec.name, description: c.description })
+    yield* followRename(c.name, spec.name)
+  }
+  for (const def of MODEL) {
+    const id = bySlug.get(def.slug)!.id
+    labelsOf.set(id, [...(labelsOf.get(id) ?? []), ...def.fields.map((f) => f.name)])
+  }
+
+  // 2b. Field labels: same field under an older spelling (`works_at`) → today's label.
+  for (const [conceptId, labels] of labelsOf) {
+    const byKey = new Map(labels.map((l) => [nameKey(l), l]))
+    const live = (yield* fieldsSvc.listFields(conceptId)) as ReadonlyArray<FieldRow>
+    for (const f of live) {
+      const label = byKey.get(nameKey(f.name))
+      if (!label || label === f.name) continue
+      // A twin already carries the label (made by hand): leave both, say so.
+      if (live.some((o) => o.name === label)) {
+        log.push(`field ${f.name}: "${label}" already exists — left as is`)
+        continue
+      }
+      yield* updateField({ id: f.id, name: label })
+      log.push(`field ${f.name} → ${label}`)
+    }
   }
 
   // 3. Fields: add what's missing (matched by name), then the title field.
@@ -215,9 +254,9 @@ const program = Effect.gen(function* () {
   for (const def of MODEL) {
     const c = bySlug.get(def.slug)!
     const existing = (yield* fieldsSvc.listFields(c.id)) as ReadonlyArray<FieldRow>
-    const ids = new Map(existing.map((f) => [f.name, f.id]))
+    const ids = new Map(existing.map((f) => [nameKey(f.name), f.id]))
     for (const f of def.fields) {
-      if (ids.has(f.name)) continue
+      if (ids.has(nameKey(f.name))) continue
       const config =
         f.kind === "relation"
           ? { target: bySlug.get(f.target!)!.id, cardinality: "one" as const }
@@ -233,11 +272,11 @@ const program = Effect.gen(function* () {
         config,
         icon: f.icon ?? null,
       })) as FieldRow
-      ids.set(f.name, added.id)
+      ids.set(nameKey(f.name), added.id)
       log.push(`+ ${def.name}.${f.name}`)
     }
     fieldIds.set(def.slug, ids)
-    const titleId = ids.get(def.title)
+    const titleId = ids.get(nameKey(def.title))
     if (titleId && c.titleFieldId !== titleId) yield* setConceptTitleField(c.id, titleId)
   }
 
@@ -247,7 +286,7 @@ const program = Effect.gen(function* () {
     log.push("sample records exist — skipped")
     return log
   }
-  const fid = (slug: string, name: string) => fieldIds.get(slug)!.get(name)!
+  const fid = (slug: string, name: string) => fieldIds.get(slug)!.get(nameKey(name))!
   const make = (slug: string, values: Record<string, unknown>) =>
     createRecord(
       bySlug.get(slug)!.id,

@@ -101,19 +101,19 @@ describe("use-cases (UI backbone)", () => {
       fields.find((f) => f.name === name)!.id
 
     const companyFields = await fieldsOf(idOf("Company"))
-    const contactFields = await fieldsOf(idOf("CompanyContact"))
-    const worksAt = fieldId(contactFields, "works_at")
+    const contactFields = await fieldsOf(idOf("Contact"))
+    const worksAt = fieldId(contactFields, "Works at")
 
     // Create record versions with field-id-keyed state (names are just labels now).
     const company = await run(
       org,
-      createRecord(idOf("Company"), { [fieldId(companyFields, "name")]: "Acme" }),
+      createRecord(idOf("Company"), { [fieldId(companyFields, "Name")]: "Acme" }),
     )
     const contact = await run(
       org,
-      createRecord(idOf("CompanyContact"), {
-        [fieldId(contactFields, "name")]: "Jane",
-        [fieldId(contactFields, "email")]: "jane@acme.com",
+      createRecord(idOf("Contact"), {
+        [fieldId(contactFields, "Name")]: "Jane",
+        [fieldId(contactFields, "Email")]: "jane@acme.com",
       }),
     )
 
@@ -134,7 +134,7 @@ describe("use-cases (UI backbone)", () => {
     expect(detail.related.length).toBe(1)
     const edge = detail.related[0]!
     expect(edge.fieldId).toBe(worksAt)
-    expect(edge.relationName).toBe("works_at")
+    expect(edge.relationName).toBe("Works at")
     expect(edge.label).toBe("Acme")
     expect(edge.conceptName).toBe("Company")
     expect(edge.direction).toBe("out")
@@ -145,14 +145,14 @@ describe("use-cases (UI backbone)", () => {
     }
     expect(
       graph.edges.some(
-        (e) => e.id === worksAt && e.from === idOf("CompanyContact") && e.to === idOf("Company"),
+        (e) => e.id === worksAt && e.from === idOf("Contact") && e.to === idOf("Company"),
       ),
     ).toBe(true)
 
     // A user field points at members, not a concept: it comes back as a userEdge.
     const owner = (await run(
       org,
-      addField({ conceptId: idOf("CompanyContact"), name: "Owner", kind: "user" }),
+      addField({ conceptId: idOf("Contact"), name: "Owner", kind: "user" }),
     )) as WithId
     const withUser = (await run(org, getConceptGraph)) as {
       edges: ReadonlyArray<{ id: string }>
@@ -160,7 +160,7 @@ describe("use-cases (UI backbone)", () => {
     }
     expect(withUser.userEdges).toContainEqual({
       id: owner.id,
-      from: idOf("CompanyContact"),
+      from: idOf("Contact"),
       fieldName: "Owner",
       multiple: false,
     })
@@ -171,7 +171,7 @@ describe("use-cases (UI backbone)", () => {
     expect(changed.length).toBeGreaterThan(2)
 
     // Inverse naming: the company side of the same edge heads with the field's
-    // inverse labels, and the company's detail lists works_at as inbound-addable.
+    // inverse labels, and the company's detail lists "Works at" as inbound-addable.
     await run(
       org,
       updateField({

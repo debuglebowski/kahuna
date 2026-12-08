@@ -768,18 +768,18 @@ const main = async (): Promise<void> => {
   const badConcept = await kahuna("record", "list", "nonexistent-concept")
   check("unknown concept exits 5", badConcept.code === 5, badConcept.stderr)
 
-  // "compan" matches Company, CompanyContact and CompanyNote in a seeded org,
-  // so this asserts the REFUSAL: guessing one would silently list the wrong
-  // concept's records.
-  const ambiguous = await kahuna("record", "list", "compan")
+  // "agree" matches Agreement and Agreement Template in a seeded org, so this
+  // asserts the REFUSAL: guessing one would silently list the wrong concept's
+  // records.
+  const ambiguous = await kahuna("record", "list", "agree")
   check(
     "an ambiguous prefix is refused with the candidates named",
     ambiguous.code === 2 &&
-      ambiguous.stderr.includes("companycontact") &&
-      ambiguous.stderr.includes("matches 3"),
+      ambiguous.stderr.includes("agreement_template") &&
+      ambiguous.stderr.includes("matches 2"),
     ambiguous.stderr,
   )
-  const exact = await kahuna("record", "list", "company", "--json")
+  const exact = await kahuna("record", "list", "agreement", "--json")
   check("an exact slug still resolves past the ambiguity", exact.code === 0, exact.stderr)
 
   const badField = await kahuna("record", "create", "company", "--field", "nope=x")
