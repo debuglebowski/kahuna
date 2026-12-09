@@ -1204,3 +1204,41 @@ describe("dashboard and sidebar-view creation are gated", () => {
     expect(made.ok).toBe(true)
   })
 })
+
+describe("deleting a concept takes its own dashboard with it", () => {
+  it("removes the dashboard createConcept made; keeps one that shows more", async () => {
+    const org = randomUUID()
+    await run(org, seedKahuna)
+    const gone = (await run(org, createConcept("Gadget"))) as WithId
+    const other = (await run(org, createConcept("Gizmo"))) as WithId
+    // A hand-made dashboard showing both concepts: it must survive the delete.
+    const listOf = (conceptId: string) => ({
+      id: randomUUID(),
+      type: "list",
+      title: null,
+      conceptId,
+      conditions: [],
+      orderBy: null,
+      limit: null,
+    })
+    await run(
+      org,
+      uc.createDashboard({
+        name: "Both",
+        scope: "org",
+        body: { direction: "col", children: [listOf(gone.id), listOf(other.id)] },
+      } as Parameters<typeof uc.createDashboard>[0]),
+    )
+    const names = async () =>
+      ((await run(org, uc.listDashboards)) as ReadonlyArray<{ name: string }>)
+        .map((d) => d.name)
+        .sort()
+    expect(await names()).toEqual(expect.arrayContaining(["Both", "Gadget", "Gizmo"]))
+
+    await run(org, deleteConcept(gone.id))
+
+    const after = await names()
+    expect(after).not.toContain("Gadget")
+    expect(after).toEqual(expect.arrayContaining(["Both", "Gizmo"]))
+  })
+})

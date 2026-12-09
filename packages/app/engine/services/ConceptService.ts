@@ -26,6 +26,25 @@ const slugify = (s: string): string =>
     .replace(/^_+|_+$/g, "") || "concept"
 
 /** Manages concept definitions (the "types" — Account, Deal, …). */
+/** True when a dashboard body (auto-layout tree, or the legacy flat `widgets`
+ *  list) holds at least one widget and every widget is configured on `conceptId`. */
+export const showsOnlyConcept = (body: unknown, conceptId: string): boolean => {
+  const widgets: Array<Record<string, unknown>> = []
+  const walk = (node: unknown): void => {
+    if (!node || typeof node !== "object") return
+    const n = node as Record<string, unknown>
+    const children = Array.isArray(n.children) ? n.children : null
+    const legacy = Array.isArray(n.widgets) ? n.widgets : null
+    if (children || legacy) {
+      for (const c of [...(children ?? []), ...(legacy ?? [])]) walk(c)
+      return
+    }
+    if (typeof n.type === "string") widgets.push(n)
+  }
+  walk(typeof body === "string" ? JSON.parse(body) : body)
+  return widgets.length > 0 && widgets.every((w) => w.conceptId === conceptId)
+}
+
 export class ConceptService extends Context.Service<ConceptService>()("engine/ConceptService", {
   make: Effect.gen(function* () {
     const sql = yield* PgClient.PgClient
@@ -520,6 +539,18 @@ export class ConceptService extends Context.Service<ConceptService>()("engine/Co
           // drop them so they don't orphan invisibly when the concept goes.
           yield* sql`DELETE FROM dashboards
             WHERE org_id = ${orgId} AND concept_id = ${id} AND kind = 'record'`
+          // So are the page dashboards that show nothing but this concept — the one
+          // `createConcept` makes for it, typically. Left behind they'd sit in the
+          // sidebar as empty "concept not found" pages. A dashboard that also shows
+          // anything else stays; its widgets on this concept just render empty.
+          const pages = yield* sql<{ readonly id: string; readonly body: unknown }>`
+            SELECT id, body FROM dashboards
+            WHERE org_id = ${orgId} AND kind = 'page' AND body::text LIKE ${`%${id}%`}`
+          for (const page of pages) {
+            if (!showsOnlyConcept(page.body, id)) continue
+            yield* sql`DELETE FROM dashboards WHERE org_id = ${orgId} AND id = ${page.id}`
+            yield* resourceRules.forget({ resourceType: "dashboard", resourceId: page.id })
+          }
           yield* sql`DELETE FROM concepts WHERE org_id = ${orgId} AND id = ${id}`
           // Access rules naming this concept, and the record rules scoped to it.
           // `access_rules.resource_id` has no FK — it points at any of five tables —
