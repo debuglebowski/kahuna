@@ -39,18 +39,15 @@ const ensureConcept = (concepts: ConceptService["Service"], spec: ConceptSpec) =
   })
 
 /**
- * Seed the Kahuna concepts + fields for the current org (OrgContext).
- * Two passes: create every concept first, then add fields — so `relation`
- * fields can resolve their `targetName` to a concept id. Idempotent: re-running
- * skips concepts/fields that already exist, and every create flows through the
- * engine's event-sourced append path.
+ * The setup every org needs before anyone can work in it: the preset access roles,
+ * Admin for the org's creator, and the default task statuses + priorities. Runs
+ * once when an org is created (`auth.ts`'s `afterCreateOrganization`) and from
+ * `bun run seed`. Idempotent. It creates NO concepts — a new org starts empty;
+ * the starter concepts below are dev-only (`scripts/dev-dataset.ts`).
  */
 export const seedKahuna = Effect.gen(function* () {
-  const concepts = yield* ConceptService
-  const fields = yield* FieldService
   const taskStatuses = yield* TaskStatusService
   const taskPriorities = yield* TaskPriorityService
-  const dashboards = yield* DashboardService
   const accessRoles = yield* AccessRoleService
 
   // Access control: seed the preset roles (Admin/Member + the automation one).
@@ -76,6 +73,21 @@ export const seedKahuna = Effect.gen(function* () {
   // Annotation layer: seed the org's default task statuses + priorities (idempotent).
   yield* taskStatuses.ensureDefaults(defaultTaskStatuses)
   yield* taskPriorities.ensureDefaults(defaultTaskPriorities)
+})
+
+/**
+ * DEV ONLY — the starter concepts (Company, Contact, Note, Agreement Template,
+ * Agreement, Policy, Runbook) with their fields, plus a list dashboard each.
+ * Not part of a new org: `scripts/dev-dataset.ts` and tests that want a
+ * populated model call it. Two passes: every concept first, then fields — so
+ * `relation` fields can resolve their `targetName` to a concept id. Idempotent:
+ * re-running skips what exists, and every create goes through the engine's
+ * event-sourced append path.
+ */
+export const seedStarterConcepts = Effect.gen(function* () {
+  const concepts = yield* ConceptService
+  const fields = yield* FieldService
+  const dashboards = yield* DashboardService
 
   const idByName = new Map<string, string>()
   for (const spec of kahunaSpec) {

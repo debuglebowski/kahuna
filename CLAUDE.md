@@ -64,7 +64,7 @@ bun run db:generate  # generate a migration from a schema change
 bun run db:check     # validate snapshots + duplicate journal ids
 
 bun run health       # DB connectivity probe
-bun run seed         # seed the Kahuna schema into an org
+bun run seed         # re-apply org setup (roles, task statuses) — no concepts
 bun run snapshot     # export/import a named dev DB + blob snapshot
 ```
 

@@ -1,8 +1,15 @@
 import "../server/env" // repo-root .env before the engine reads DATABASE_URL
+import { randomUUID } from "node:crypto"
 import { Effect } from "effect"
-import { ConceptService, DashboardService, FieldService, RecordService } from "#engine"
+import {
+  ConceptService,
+  type DashboardBody,
+  DashboardService,
+  FieldService,
+  RecordService,
+} from "#engine"
 import { runEngineOrThrow, systemScope } from "../server/runtime"
-import { nameKey, seedKahuna } from "../server/seed/seed"
+import { nameKey, seedKahuna, seedStarterConcepts } from "../server/seed/seed"
 import { kahunaSpec } from "../server/seed/spec"
 import {
   addField,
@@ -20,12 +27,16 @@ import {
  * DEV ONLY: `bun scripts/dev-dataset.ts <orgId> [actorUserId]`
  *
  * Shapes an org into something you can point the integrations at:
- *   - runs the product seed (idempotent) so the base concepts exist
+ *   - runs the org setup + the starter concepts (Company, Contact, Note, Agreement
+ *     Template, Agreement, Policy, Runbook) — a new org has none of them
  *   - purges `CliBulk*` concepts left by `verify-cli`
  *   - brings names up to date: concepts seeded under a former name
  *     (CompanyContact → Contact, …) and snake_case fields (`works_at` → "Works at")
  *   - gives Company / Contact a field per Zero/Apollo/Clay attribute, adds Deal
  *     (Zero deals) and Meeting (Google Calendar events)
+ *   - gives every concept without a record view a standard one (details, document,
+ *     connections | notes/tasks/activity tabs, files) — managed concepts excepted,
+ *     they render their own read-only view
  *   - seeds a small, linked sample graph — once (skipped if Company has records)
  *
  * Concepts are found by their immutable slug, fields by `nameKey` (case, spaces
@@ -156,16 +167,87 @@ interface ConceptRow {
   readonly slug: string
   readonly description: string | null
   readonly titleFieldId: string | null
+  readonly managedBy: string | null
+  readonly versioningEnabled: boolean
 }
 interface FieldRow {
   readonly id: string
   readonly name: string
+  readonly kind?: string
+}
+
+const fr = (value: number) => ({ unit: "fr" as const, value, min: 6 })
+const widget = (type: string, extra: Record<string, unknown> = {}) => ({
+  id: randomUUID(),
+  type,
+  title: null,
+  w: fr(1),
+  h: fr(1),
+  ...extra,
+})
+
+/**
+ * A plain record view: the record itself on the left (details, its rich text,
+ * what it's connected to), the conversation around it on the right (notes, tasks,
+ * activity — and versions when it has them — as tabs, files below).
+ */
+const recordViewBody = (concept: ConceptRow, fields: ReadonlyArray<FieldRow>): DashboardBody => {
+  const richtext = fields.find((f) => f.kind === "richtext")
+  const main = [
+    widget("record-details"),
+    ...(richtext
+      ? [
+          widget("document", {
+            conceptId: concept.id,
+            recordVersionId: null,
+            fieldId: richtext.id,
+          }),
+        ]
+      : []),
+    widget("record-connections"),
+  ]
+  const tabs = [
+    widget("record-notes", { title: "Notes" }),
+    widget("record-tasks", { title: "Tasks" }),
+    widget("record-activity", { title: "Activity" }),
+    ...(concept.versioningEnabled ? [widget("record-versions", { title: "Versions" })] : []),
+  ]
+  return {
+    direction: "row",
+    children: [
+      { id: randomUUID(), type: "group", direction: "col", w: fr(2), children: main },
+      {
+        id: randomUUID(),
+        type: "group",
+        direction: "col",
+        w: fr(1),
+        children: [
+          {
+            id: randomUUID(),
+            type: "group",
+            direction: "col",
+            display: "tabs",
+            tabBar: "top",
+            h: fr(2),
+            children: tabs,
+          },
+          widget("files", {
+            conceptId: null,
+            scope: "recordVersion",
+            recordVersionId: null,
+            allowUpload: true,
+          }),
+        ],
+      },
+    ],
+  } as unknown as DashboardBody
 }
 
 const program = Effect.gen(function* () {
   const log: string[] = []
   const concepts = yield* ConceptService
   yield* seedKahuna
+  yield* seedStarterConcepts
 
   const fieldsSvc = yield* FieldService
   const records = yield* RecordService
@@ -278,6 +360,21 @@ const program = Effect.gen(function* () {
     fieldIds.set(def.slug, ids)
     const titleId = ids.get(nameKey(def.title))
     if (titleId && c.titleFieldId !== titleId) yield* setConceptTitleField(c.id, titleId)
+  }
+
+  // 3b. Record views: every concept that has none gets the plain one above.
+  for (const c of (yield* concepts.list()) as ReadonlyArray<ConceptRow>) {
+    if (c.managedBy) continue
+    if ((yield* dashboards.listRecordDashboards(c.id)).length > 0) continue
+    const fields = (yield* fieldsSvc.listFields(c.id)) as ReadonlyArray<FieldRow>
+    yield* dashboards.create({
+      name: c.name,
+      scope: "org",
+      kind: "record",
+      conceptId: c.id,
+      body: recordViewBody(c, fields),
+    })
+    log.push(`record view for ${c.name}`)
   }
 
   // 4. Sample graph — once.

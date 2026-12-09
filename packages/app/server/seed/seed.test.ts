@@ -3,16 +3,27 @@ import { Effect } from "effect"
 import { describe, expect, it } from "vitest"
 import { ConceptService, type EngineServices, FieldService, type OrgContext } from "#engine"
 import { runEngineOrThrow, systemScope } from "../runtime"
-import { seedKahuna } from "./seed"
+import { seedKahuna, seedStarterConcepts } from "./seed"
 
 const run = <A, E>(orgId: string, eff: Effect.Effect<A, E, OrgContext | EngineServices>) =>
   runEngineOrThrow(systemScope(orgId, "system"), eff)
 
 describe("kahuna seed", () => {
-  it("creates the 8 model concepts and is idempotent", async () => {
+  it("the org setup creates no concepts — a new org starts empty", async () => {
     const org = randomUUID()
     await run(org, seedKahuna)
-    await run(org, seedKahuna) // re-run must not error or duplicate
+    await run(org, seedKahuna) // re-run must not error
+    const concepts = await run(
+      org,
+      Effect.flatMap(ConceptService, (c) => c.list()),
+    )
+    expect(concepts).toEqual([])
+  })
+
+  it("the dev starter creates the 7 model concepts and is idempotent", async () => {
+    const org = randomUUID()
+    await run(org, seedStarterConcepts)
+    await run(org, seedStarterConcepts) // re-run must not error or duplicate
     const names = await run(
       org,
       Effect.flatMap(ConceptService, (c) => c.list()).pipe(
@@ -32,7 +43,7 @@ describe("kahuna seed", () => {
 
   it("Agreement's relation fields resolve to concept ids + a status state machine", async () => {
     const org = randomUUID()
-    await run(org, seedKahuna)
+    await run(org, seedStarterConcepts)
     const { fields, companyId, templateId } = await run(
       org,
       Effect.gen(function* () {
@@ -58,7 +69,7 @@ describe("kahuna seed", () => {
 
   it("Contact's Reports to is a self-referencing relation", async () => {
     const org = randomUUID()
-    await run(org, seedKahuna)
+    await run(org, seedStarterConcepts)
     const { reportsTo, contactId } = await run(
       org,
       Effect.gen(function* () {
@@ -76,7 +87,7 @@ describe("kahuna seed", () => {
 
   it("CompanyNote carries a user (author) field", async () => {
     const org = randomUUID()
-    await run(org, seedKahuna)
+    await run(org, seedStarterConcepts)
     const author = await run(
       org,
       Effect.gen(function* () {
@@ -102,7 +113,7 @@ describe("kahuna seed", () => {
         yield* fieldSvc.addField({ conceptId: legacy.id, name: "email", kind: "text" })
       }),
     )
-    await run(org, seedKahuna)
+    await run(org, seedStarterConcepts)
     const { names, contactFields } = await run(
       org,
       Effect.gen(function* () {

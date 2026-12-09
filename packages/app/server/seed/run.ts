@@ -3,8 +3,9 @@ import { runEngineOrThrow, systemScope } from "../runtime"
 import { seedKahuna } from "./seed"
 
 /**
- * CLI: `bun server/seed/run.ts <orgId>` — seed the Kahuna schema into an org.
- * The org id is a BetterAuth organization.id (Tier-0). Safe to re-run.
+ * CLI: `bun server/seed/run.ts <orgId>` — (re)apply the org setup (roles, Admin
+ * for the actor, task statuses + priorities). Creates no concepts. The org id is a
+ * BetterAuth organization.id (Tier-0). Safe to re-run.
  */
 const orgId = process.argv[2] ?? process.env.SEED_ORG_ID
 if (!orgId) {
@@ -12,6 +13,6 @@ if (!orgId) {
   process.exit(1)
 }
 
-const result = await runEngineOrThrow(systemScope(orgId, "system"), seedKahuna)
-console.log(`Seeded ${result.concepts} concepts into org ${orgId}`)
+await runEngineOrThrow(systemScope(orgId, "system"), seedKahuna)
+console.log(`Org setup applied to ${orgId}`)
 process.exit(0)

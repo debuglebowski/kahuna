@@ -19,7 +19,7 @@ import {
   unrestrictedPolicy,
 } from "#engine"
 import { runEngine, runEngineOrThrow, systemScope } from "./runtime"
-import { seedKahuna } from "./seed/seed"
+import { seedKahuna, seedStarterConcepts } from "./seed/seed"
 import * as uc from "./use-cases"
 import {
   addField,
@@ -90,6 +90,7 @@ describe("use-cases (UI backbone)", () => {
   it("builds a graph from generic primitives, keyed by field id, and surfaces it", async () => {
     const org = randomUUID()
     await run(org, seedKahuna)
+    await run(org, seedStarterConcepts)
 
     // The app identifies concepts + fields by id; resolve seeded names → ids.
     const concepts = (await run(org, listConcepts())) as ReadonlyArray<{ id: string; name: string }>
