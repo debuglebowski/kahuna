@@ -238,7 +238,28 @@ describe("integration commands", () => {
   it("sets mode and scope", async () => {
     await capture(["integration", "update", "deal", "--mode", "two-way", "--scope", "selected"])
     expect(sent("setSyncMode")).toEqual([{ bindingId: "b-deal-0002", mode: "two_way" }])
-    expect(sent("setSyncScopeMode")).toEqual([{ bindingId: "b-deal-0002", mode: "selected" }])
+    expect(sent("setSyncScopeMode")).toEqual([
+      { bindingId: "b-deal-0002", mode: "selected", limit: null },
+    ])
+  })
+
+  it("sets the newest-N scope, and refuses it without a sane --limit", async () => {
+    await capture(["integration", "update", "deal", "--scope", "newest", "--limit", "25"])
+    expect(sent("setSyncScopeMode")).toEqual([
+      { bindingId: "b-deal-0002", mode: "newest", limit: 25 },
+    ])
+    calls.length = 0
+    const bad = await capture([
+      "integration",
+      "update",
+      "deal",
+      "--scope",
+      "newest",
+      "--limit",
+      "0",
+    ])
+    expect(bad.code).toBe(EXIT.usage)
+    expect(sent("setSyncScopeMode")).toEqual([])
   })
 
   it("connects Zero, picking the workspace by name when the key sees several", async () => {
