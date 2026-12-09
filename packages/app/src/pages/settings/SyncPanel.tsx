@@ -1,41 +1,53 @@
 import { useInfiniteQuery, useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
 import {
+  ArrowLeft,
   ArrowRight,
+  Check,
   Eraser,
-  Eye,
-  Link2,
-  ListChecks,
+  MoreHorizontal,
   Pause,
   Play,
   Plus,
   RefreshCw,
   RotateCcw,
+  Settings2,
+  X,
 } from "lucide-react"
-import { useEffect, useRef, useState } from "react"
+import { type ReactNode, useEffect, useRef, useState } from "react"
 import { Checkbox } from "@/components/ui/checkbox"
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuTrigger,
+} from "@/components/ui/dropdown-menu"
 import { Label } from "@/components/ui/label"
 import {
   Select,
   SelectContent,
-  SelectGroup,
   SelectItem,
-  SelectLabel,
   SelectTrigger,
   SelectValue,
 } from "@/components/ui/select"
-import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs"
+import {
+  Table,
+  TableBody,
+  TableCell,
+  TableHead,
+  TableHeader,
+  TableRow,
+} from "@/components/ui/table"
+import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs"
 import {
   Badge,
   Button,
   Card,
   CardHeader,
   ConfirmDialog,
-  Field,
   FilterInput,
+  Input,
   Modal,
   Spinner,
-  TabBar,
-  TabBarItem,
 } from "../../components/ui"
 import { relativeTime } from "../../lib/activity"
 import {
@@ -50,6 +62,7 @@ import {
   type SyncRemoteItem,
   type SyncScope,
 } from "../../lib/api"
+import { cn } from "../../lib/utils"
 import { FieldForm, type FieldFormValue } from "./FieldForm"
 import { Feedback } from "./parts"
 import { useIsAdmin } from "./SettingsLayout"
@@ -102,83 +115,128 @@ export function SyncPanel({ connector }: { connector: (id: string) => boolean })
 
 const objectName = (type: string) => type.charAt(0).toUpperCase() + type.slice(1)
 
+/** A remote object's display name, plural: "company" → "Companies". */
+const objectPlural = (type: string) => {
+  const name = objectName(type)
+  return /[^aeiou]y$/i.test(name) ? `${name.slice(0, -1)}ies` : `${name}s`
+}
+
 /**
- * One synced object: where it lands and how its properties map (Fields), and
- * which remote records come in (Records). Nothing syncs before Fields is saved
- * once, for connectors that ask for it.
+ * One synced object. Until it first syncs it is a guided setup — Destination,
+ * Fields, Records, Review — ending in "Enable sync". After that it collapses to
+ * a status line; "Edit setup" opens the same steps again.
  */
 function ObjectCard({ binding: b, admin }: { binding: SyncBinding; admin: boolean }) {
   const qc = useQueryClient()
   const refresh = () => qc.invalidateQueries({ queryKey: ["sync"] })
-  const mode = useMutation({
-    mutationFn: (m: SyncBinding["mode"]) => api.setSyncMode(b.id, m),
-    onSuccess: refresh,
-  })
+  const [editing, setEditing] = useState(false)
+  const [confirmReset, setConfirmReset] = useState(false)
+  const started = b.enabled || b.resetting || b.lastSyncAt !== null
+  return (
+    <Card>
+      {editing || !started ? (
+        <SetupFlow
+          binding={b}
+          admin={admin}
+          onClose={started ? () => setEditing(false) : undefined}
+          onEnabled={() => setEditing(false)}
+        />
+      ) : (
+        <SyncSummary
+          binding={b}
+          onEdit={() => setEditing(true)}
+          onReset={() => setConfirmReset(true)}
+        />
+      )}
+      {confirmReset && (
+        <ResetDialog binding={b} onDone={refresh} onClose={() => setConfirmReset(false)} />
+      )}
+    </Card>
+  )
+}
+
+function CardTitle({ binding: b, badges }: { binding: SyncBinding; badges: ReactNode }) {
+  return (
+    <span className="flex items-center gap-2">
+      {objectPlural(b.objectType)}
+      <span className="font-normal text-muted-foreground">
+        from {b.connectorLabel}
+        {!b.mine && b.ownerName ? ` · ${b.ownerName}` : ""}
+      </span>
+      {badges}
+    </span>
+  )
+}
+
+/** A set-up object at a glance: on/off, how much came in, how it matches. */
+function SyncSummary({
+  binding: b,
+  onEdit,
+  onReset,
+}: {
+  binding: SyncBinding
+  onEdit: () => void
+  onReset: () => void
+}) {
+  const qc = useQueryClient()
+  const refresh = () => qc.invalidateQueries({ queryKey: ["sync"] })
   const sync = useMutation({ mutationFn: () => api.syncBindingNow(b.id), onSuccess: refresh })
   const toggle = useMutation({
     mutationFn: (on: boolean) => api.setSyncEnabled(b.id, on),
     onSuccess: refresh,
   })
-  const [confirmReset, setConfirmReset] = useState(false)
-  const [tab, setTab] = useState("fields")
-  // Enabling with unsaved Fields would import into the last SAVED target.
-  const [fieldsDirty, setFieldsDirty] = useState(false)
-  const error = mode.error ?? sync.error ?? toggle.error
+  const scope = useQuery({
+    queryKey: ["sync", "scope", b.id],
+    queryFn: () => api.getSyncScope(b.id),
+  })
+  // The imported count moves with each pull: refetch it when one finishes.
+  useEffect(() => {
+    if (b.lastSyncAt) qc.invalidateQueries({ queryKey: ["sync", "scope", b.id] })
+  }, [b.lastSyncAt, b.id, qc])
+  const view = useQuery({
+    queryKey: ["sync", "mapping", b.id],
+    queryFn: () => api.getSyncMapping(b.id),
+  })
+  const v = view.data
+  const matchKey = v?.matchKey ? v.source.find((s) => s.key === v.matchKey)?.name : null
+  const facts = [
+    scope.data && `${scope.data.imported} imported`,
+    `into ${b.conceptName ?? v?.defaultConceptName ?? "its own concept"}`,
+    v?.conceptId ? (matchKey ? `matched by ${matchKey}` : "no matching") : null,
+    b.mode === "two_way" ? "two-way" : "one-way",
+    b.enabled ? `synced ${ago(b.lastSyncAt)}` : `last synced ${ago(b.lastSyncAt)}`,
+  ].filter(Boolean)
+  const error = sync.error ?? toggle.error
   return (
-    <Card>
+    <>
       <CardHeader
         title={
-          <span className="flex items-center gap-2">
-            {objectName(b.objectType)}
-            {!b.mine && b.ownerName && (
-              <span className="font-normal text-muted-foreground">· {b.ownerName}</span>
-            )}
-            {b.conceptName && (
-              <span className="font-normal text-muted-foreground">→ {b.conceptName}</span>
-            )}
-            {b.resetting ? (
-              <Badge tone="amber">Resetting</Badge>
-            ) : b.enabled ? (
-              <Badge tone="green">On</Badge>
-            ) : (
-              <Badge tone="gray">Off</Badge>
-            )}
-            {b.pendingRecords > 0 && <Badge tone="blue">{b.pendingRecords} pending</Badge>}
-            {b.openConflicts > 0 && <Badge tone="amber">{b.openConflicts} conflicts</Badge>}
-            {b.lastError && <Badge tone="red">Error</Badge>}
-          </span>
+          <CardTitle
+            binding={b}
+            badges={
+              <>
+                {b.resetting ? (
+                  <Badge tone="amber">Resetting</Badge>
+                ) : b.enabled ? (
+                  <Badge tone="green">Syncing</Badge>
+                ) : (
+                  <Badge tone="gray">Paused</Badge>
+                )}
+                {b.pendingRecords > 0 && <Badge tone="blue">{b.pendingRecords} pending</Badge>}
+                {b.openConflicts > 0 && <Badge tone="amber">{b.openConflicts} conflicts</Badge>}
+                {b.lastError && <Badge tone="red">Error</Badge>}
+              </>
+            }
+          />
         }
         action={
-          <div className="flex items-center gap-2">
-            {b.canTwoWay ? (
-              <Select
-                value={b.mode}
-                onValueChange={(m) => mode.mutate(m as SyncBinding["mode"])}
-                disabled={mode.isPending}
-              >
-                <SelectTrigger className="w-32" aria-label="Sync direction">
-                  <SelectValue />
-                </SelectTrigger>
-                <SelectContent>
-                  <SelectItem value="one_way">One-way</SelectItem>
-                  <SelectItem value="two_way">Two-way</SelectItem>
-                </SelectContent>
-              </Select>
-            ) : (
-              <Badge tone="gray">One-way</Badge>
-            )}
-            <Button
-              variant="outline"
-              size="sm"
-              onClick={() => setConfirmReset(true)}
-              disabled={b.resetting}
-              title="Switch off and delete everything this imported"
-            >
-              <Eraser className="size-4" />
-              Reset
-            </Button>
-            {b.resetting ? null : b.enabled ? (
-              <>
+          b.resetting ? null : (
+            <div className="flex items-center gap-2">
+              <Button variant="outline" size="sm" onClick={onEdit}>
+                <Settings2 className="size-4" />
+                Edit setup
+              </Button>
+              {b.enabled ? (
                 <Button
                   variant="outline"
                   size="sm"
@@ -188,63 +246,48 @@ function ObjectCard({ binding: b, admin }: { binding: SyncBinding; admin: boolea
                   <RefreshCw className="size-4" />
                   {sync.isSuccess ? "Queued" : "Sync now"}
                 </Button>
-                <Button
-                  variant="outline"
-                  size="sm"
-                  onClick={() => toggle.mutate(false)}
-                  disabled={toggle.isPending}
-                >
-                  <Pause className="size-4" />
-                  Pause
+              ) : (
+                <Button size="sm" onClick={() => toggle.mutate(true)} disabled={toggle.isPending}>
+                  <Play className="size-4" />
+                  {toggle.isPending ? "Resuming…" : "Resume"}
                 </Button>
-              </>
-            ) : (
-              <Button
-                size="sm"
-                onClick={() => toggle.mutate(true)}
-                disabled={toggle.isPending || fieldsDirty}
-                title={fieldsDirty ? "Save Fields first" : undefined}
-              >
-                <Play className="size-4" />
-                {toggle.isPending ? "Enabling…" : "Enable sync"}
-              </Button>
-            )}
-          </div>
+              )}
+              <DropdownMenu>
+                <DropdownMenuTrigger asChild>
+                  <Button variant="ghost" size="sm" aria-label="More">
+                    <MoreHorizontal className="size-4" />
+                  </Button>
+                </DropdownMenuTrigger>
+                <DropdownMenuContent align="end">
+                  {b.enabled && (
+                    <DropdownMenuItem onSelect={() => toggle.mutate(false)}>
+                      <Pause className="size-4" />
+                      Pause
+                    </DropdownMenuItem>
+                  )}
+                  <DropdownMenuItem variant="destructive" onSelect={onReset}>
+                    <Eraser className="size-4" />
+                    Reset — delete what it imported…
+                  </DropdownMenuItem>
+                </DropdownMenuContent>
+              </DropdownMenu>
+            </div>
+          )
         }
       />
-      <div className="space-y-4 px-6 py-4">
-        <div className="text-xs text-muted-foreground">
+      <div className="space-y-1 px-6 py-3 text-sm text-muted-foreground">
+        <div>
           {b.resetting
-            ? "Resetting — deleting imported records. Setup is locked until it finishes."
-            : b.enabled
-              ? `Synced ${ago(b.lastSyncAt)} · full ${ago(b.lastFullSyncAt)}`
-              : b.lastSyncAt
-                ? `Paused — records already imported stay, nothing is updated. Last synced ${ago(b.lastSyncAt)}.`
-                : "Off — nothing is imported yet. Choose Fields and Records, preview, then enable sync."}
+            ? "Deleting imported records. Setup is locked until it finishes."
+            : facts.join(" · ")}
         </div>
+        {!b.enabled && !b.resetting && (
+          <div className="text-xs">Paused — records already imported stay, nothing is updated.</div>
+        )}
         {b.lastError && <div className="text-xs text-destructive">{b.lastError}</div>}
-        {error && <p className="text-sm text-destructive">{setupError(error)}</p>}
-        <Tabs value={tab} onValueChange={setTab} className="gap-4">
-          <TabBar>
-            <TabBarItem value="fields" icon={<Link2 size={16} />}>
-              Fields
-            </TabBarItem>
-            <TabBarItem value="records" icon={<ListChecks size={16} />}>
-              Records
-            </TabBarItem>
-          </TabBar>
-          <TabsContent value="fields">
-            <MappingSection binding={b} admin={admin} onDirty={setFieldsDirty} />
-          </TabsContent>
-          <TabsContent value="records">
-            <RecordsSection binding={b} />
-          </TabsContent>
-        </Tabs>
+        {error && <div className="text-xs text-destructive">{setupError(error)}</div>}
       </div>
-      {confirmReset && (
-        <ResetDialog binding={b} onDone={refresh} onClose={() => setConfirmReset(false)} />
-      )}
-    </Card>
+    </>
   )
 }
 
@@ -329,6 +372,7 @@ const SETUP_ERRORS: Record<string, string> = {
   RESETTING: "A reset is still deleting imported records. Try again once it finishes.",
   FORBIDDEN: "Only an admin can import into one of the org's concepts.",
   BROWSE_UNSUPPORTED: "This integration can't list its records.",
+  BAD_LIMIT: "Pick a whole number from 1 to 1000.",
   TOO_MANY: "Too many at once. Pick fewer.",
   CONCEPT_NOT_ALLOWED: "That concept can't receive synced records.",
   INCOMPATIBLE_FIELD: "A field doesn't fit the property mapped onto it.",
@@ -347,51 +391,128 @@ const setupError = (e: unknown): string | null => {
   return code === "REQUIRED_FIELD_UNMAPPED" && message ? `${text}: ${message}.` : text
 }
 
-function MappingSection({
-  binding,
-  admin,
-  onDirty,
-}: {
-  binding: SyncBinding
-  admin: boolean
-  onDirty: (dirty: boolean) => void
-}) {
-  const view = useQuery({
-    queryKey: ["sync", "mapping", binding.id],
-    queryFn: () => api.getSyncMapping(binding.id),
-  })
-  if (view.isPending) return <Spinner />
-  if (view.error) return <p className="text-sm text-destructive">{view.error.message}</p>
-  const v = view.data
-  // Saved → fresh form from the saved state.
-  return (
-    <MappingForm
-      key={`${v.conceptId}|${v.configured}|${v.matchKey}|${JSON.stringify(v.fieldMap)}`}
-      view={v}
-      admin={admin}
-      twoWay={binding.mode === "two_way"}
-      onDirty={onDirty}
-    />
-  )
+const STEPS = ["Destination", "Fields", "Records", "Review"] as const
+
+/** Name equality the way the seed and CLI see it: case, spaces, _ and - ignored. */
+const nameKey = (s: string) =>
+  s
+    .trim()
+    .toLowerCase()
+    .replace(/[\s_-]+/g, "")
+
+type Concept = SyncMapping["concepts"][number]
+
+/** Map every still-unmapped property onto the same-named field that takes it. */
+const mapByName = (
+  concept: Concept,
+  source: SyncMapping["source"],
+  start: Record<string, string>,
+): Record<string, string> => {
+  const next = { ...start }
+  for (const s of source) {
+    if (next[s.key]) continue
+    const taken = new Set(Object.values(next))
+    const hit = concept.fields.find(
+      (f) => f.accepts.includes(s.key) && !taken.has(f.id) && nameKey(f.name) === nameKey(s.name),
+    )
+    if (hit) next[s.key] = hit.id
+  }
+  return next
 }
 
 /**
- * Where a synced object lands: the connector's own concept, or one of the org's
- * concepts with each property mapped onto a field (or skipped), plus the
- * property that links existing records instead of duplicating them. Preview
- * shows a few remote records as this (unsaved) mapping would bring them in.
+ * The guided setup. The step lives here; the mapping draft lives in the keyed
+ * {@link SetupSteps} below, which remounts from the saved state after each save.
  */
-function MappingForm({
+function SetupFlow({
+  binding: b,
+  admin,
+  onClose,
+  onEnabled,
+}: {
+  binding: SyncBinding
+  admin: boolean
+  /** Set once the object has synced: leave setup without enabling. */
+  onClose?: () => void
+  onEnabled: () => void
+}) {
+  const [step, setStep] = useState(1)
+  const [visited, setVisited] = useState(1)
+  const view = useQuery({
+    queryKey: ["sync", "mapping", b.id],
+    queryFn: () => api.getSyncMapping(b.id),
+  })
+  const go = (n: number) => {
+    setStep(n)
+    setVisited((m) => Math.max(m, n))
+  }
+  const v = view.data
+  return (
+    <>
+      <CardHeader
+        title={
+          <CardTitle
+            binding={b}
+            badges={
+              b.enabled ? (
+                <Badge tone="green">Syncing</Badge>
+              ) : (
+                <Badge tone="amber">
+                  Setting up · {step} of {STEPS.length}
+                </Badge>
+              )
+            }
+          />
+        }
+        action={
+          onClose && (
+            <Button variant="ghost" size="sm" onClick={onClose} aria-label="Close setup">
+              <X className="size-4" />
+            </Button>
+          )
+        }
+      />
+      {view.isPending ? (
+        <div className="px-6 py-4">
+          <Spinner />
+        </div>
+      ) : view.error || !v ? (
+        <p className="px-6 py-4 text-sm text-destructive">{view.error?.message}</p>
+      ) : (
+        <SetupSteps
+          key={`${v.conceptId}|${v.configured}|${v.matchKey}|${JSON.stringify(v.fieldMap)}`}
+          binding={b}
+          view={v}
+          admin={admin}
+          step={step}
+          reachable={Math.max(visited, v.configured ? STEPS.length : 1)}
+          go={go}
+          onClose={onClose}
+          onEnabled={onEnabled}
+        />
+      )}
+    </>
+  )
+}
+
+function SetupSteps({
+  binding: b,
   view,
   admin,
-  twoWay,
-  onDirty,
+  step,
+  reachable,
+  go,
+  onClose,
+  onEnabled,
 }: {
+  binding: SyncBinding
   view: SyncMapping
   admin: boolean
-  /** Tag pushable properties only while the object actually syncs both ways. */
-  twoWay: boolean
-  onDirty: (dirty: boolean) => void
+  step: number
+  reachable: number
+  go: (n: number) => void
+  onClose?: () => void
+  onEnabled: () => void
 }) {
   const qc = useQueryClient()
   const [conceptId, setConceptId] = useState<string>(view.conceptId ?? DEFAULT)
@@ -408,14 +529,7 @@ function MappingForm({
     if (prefilledFor.current === conceptId) return
     prefilledFor.current = conceptId
     if (!concept || conceptId === view.conceptId) return
-    const next: Record<string, string> = {}
-    for (const s of view.source) {
-      const hit = concept.fields.find(
-        (f) => f.accepts.includes(s.key) && f.name.trim().toLowerCase() === s.name.toLowerCase(),
-      )
-      if (hit && !Object.values(next).includes(hit.id)) next[s.key] = hit.id
-    }
-    setFieldMap(next)
+    setFieldMap(mapByName(concept, view.source, {}))
     setMatchKey(NONE)
   }, [concept, conceptId, view.conceptId, view.source])
 
@@ -426,21 +540,279 @@ function MappingForm({
   }
   const save = useMutation({
     mutationFn: () => api.saveSyncMapping(view.bindingId, input),
+    onSuccess: () => qc.invalidateQueries({ queryKey: ["sync"] }),
+  })
+  const edit =
+    <T,>(set: (v: T) => void) =>
+    (v: T) => {
+      set(v)
+      setDirty(true)
+      save.reset()
+    }
+
+  // Moving on saves the mapping: past Fields, or past Destination when there is
+  // nothing to map. Back never saves — the draft is kept while you look around.
+  const advance = (n: number) => {
+    const leavesMapping = n > 2 || (n === 2 && step === 1 && !concept)
+    if (n > step && leavesMapping && (dirty || !view.configured))
+      save.mutate(undefined, { onSuccess: () => go(n) })
+    else go(n)
+  }
+
+  const toggle = useMutation({
+    mutationFn: () => api.setSyncEnabled(b.id, true),
     onSuccess: () => {
-      setDirty(false)
       qc.invalidateQueries({ queryKey: ["sync"] })
+      onEnabled()
     },
   })
-  const preview = useMutation({
-    mutationFn: () => api.previewSyncMapping(view.bindingId, input),
-  })
+
+  const mapped = view.source.filter((s) => fieldMap[s.key])
+  const nextLabel =
+    step < STEPS.length
+      ? `Next: ${STEPS[step]}`
+      : b.enabled
+        ? "Done"
+        : toggle.isPending
+          ? "Enabling…"
+          : "Enable sync"
+  const onNext = () => {
+    if (step < STEPS.length) advance(step + 1)
+    else if (b.enabled) onClose?.()
+    else toggle.mutate()
+  }
+  const error = save.error ?? toggle.error
+
+  return (
+    <>
+      <div className="flex border-b">
+        {STEPS.map((label, i) => {
+          const n = i + 1
+          const done = n < step
+          const current = n === step
+          return (
+            <button
+              key={label}
+              type="button"
+              disabled={n > reachable || save.isPending}
+              onClick={() => advance(n)}
+              className={cn(
+                "flex flex-1 items-center gap-2 border-b-2 px-5 py-3 text-left text-sm transition-colors",
+                current
+                  ? "border-foreground text-foreground"
+                  : "border-transparent text-muted-foreground",
+                n > reachable ? "cursor-default opacity-60" : "hover:text-foreground",
+              )}
+            >
+              <span
+                className={cn(
+                  "grid size-5 shrink-0 place-items-center rounded-full border text-xs",
+                  current && "border-foreground",
+                  done && "border-green-600 text-green-600",
+                )}
+              >
+                {done ? <Check className="size-3" /> : n}
+              </span>
+              {label}
+            </button>
+          )
+        })}
+      </div>
+
+      <div className="space-y-4 px-6 py-5">
+        {step === 1 && (
+          <DestinationStep
+            view={view}
+            admin={admin}
+            conceptId={conceptId}
+            onChange={edit(setConceptId)}
+          />
+        )}
+        {step === 2 &&
+          (concept ? (
+            <FieldsStep
+              view={view}
+              concept={concept}
+              admin={admin}
+              twoWay={b.mode === "two_way"}
+              fieldMap={fieldMap}
+              setFieldMap={edit(setFieldMap)}
+              matchKey={matchKey}
+              setMatchKey={edit(setMatchKey)}
+            />
+          ) : (
+            <div className="space-y-2 text-sm">
+              <p className="text-muted-foreground">
+                Every property comes in, into {view.defaultConceptName} — nothing to map.
+              </p>
+              <p>{view.source.map((s) => s.name).join(", ")}</p>
+            </div>
+          ))}
+        {step === 3 && <RecordsSection binding={b} />}
+        {step === 4 && <ReviewStep binding={b} view={view} onEdit={go} />}
+        {error && <p className="text-sm text-destructive">{setupError(error)}</p>}
+      </div>
+
+      <div className="flex items-center justify-between border-t px-6 py-3">
+        <Button
+          variant="ghost"
+          size="sm"
+          onClick={() => go(step - 1)}
+          disabled={step === 1 || save.isPending}
+        >
+          <ArrowLeft className="size-4" />
+          Back
+        </Button>
+        <div className="flex items-center gap-3">
+          {step <= 2 && dirty && (
+            <span className="text-xs text-muted-foreground">Saved when you continue</span>
+          )}
+          <Button
+            size="sm"
+            onClick={onNext}
+            disabled={
+              save.isPending || toggle.isPending || (step === 2 && !!concept && mapped.length === 0)
+            }
+          >
+            {save.isPending ? "Saving…" : nextLabel}
+            {step < STEPS.length && <ArrowRight className="size-4" />}
+          </Button>
+        </div>
+      </div>
+    </>
+  )
+}
+
+/** Where the object lands: the connector's own concept, or one of the org's. */
+function DestinationStep({
+  view,
+  admin,
+  conceptId,
+  onChange,
+}: {
+  view: SyncMapping
+  admin: boolean
+  conceptId: string
+  onChange: (id: string) => void
+}) {
+  const own = conceptId !== DEFAULT
+  const [lastOwn, setLastOwn] = useState(own ? conceptId : (view.concepts[0]?.id ?? null))
+  const things = objectPlural(view.objectType).toLowerCase()
+  // Two options side by side, one line each; the second carries its concept
+  // select at its right edge.
+  const dot = (on: boolean) => (
+    <span
+      className={cn(
+        "size-4 shrink-0 rounded-full border",
+        on ? "border-[5px] border-foreground" : "border-muted-foreground/50",
+      )}
+    />
+  )
+  const option = (on: boolean) =>
+    cn(
+      "flex min-h-14 items-center gap-3 rounded-lg border px-3 py-2 text-left transition-colors",
+      on ? "border-foreground bg-muted/40" : "hover:bg-muted/30",
+    )
+  const text = (title: string, hint: string) => (
+    <span className="min-w-0 flex-1">
+      <span className="block truncate text-sm font-medium">{title}</span>
+      <span className="block truncate text-xs text-muted-foreground">{hint}</span>
+    </span>
+  )
+  return (
+    <div className="space-y-3">
+      <p className="text-sm text-muted-foreground">
+        Where should {view.connectorLabel} {things} land?
+      </p>
+      <div className="grid gap-3 md:grid-cols-2">
+        <button
+          type="button"
+          aria-pressed={!own}
+          className={cn(option(!own), "disabled:cursor-not-allowed disabled:opacity-60")}
+          disabled={!admin}
+          onClick={() => onChange(DEFAULT)}
+        >
+          {dot(!own)}
+          {text(
+            "Let Kahuna manage the concept",
+            `Into “${view.defaultConceptName}” — every property, kept in sync, read-only`,
+          )}
+        </button>
+        <div className={option(own)}>
+          <button
+            type="button"
+            aria-pressed={own}
+            className="flex min-w-0 flex-1 items-center gap-3 text-left disabled:cursor-not-allowed disabled:opacity-60"
+            disabled={!admin || !lastOwn}
+            onClick={() => lastOwn && onChange(lastOwn)}
+          >
+            {dot(own)}
+            {text("Use one of your own concepts", "You pick the field for each property")}
+          </button>
+          <Select
+            value={own ? conceptId : ""}
+            onValueChange={(id) => {
+              setLastOwn(id)
+              onChange(id)
+            }}
+            disabled={!admin || view.concepts.length === 0}
+          >
+            <SelectTrigger aria-label="Target concept" size="sm" className="w-40 shrink-0">
+              <SelectValue placeholder="Choose…" />
+            </SelectTrigger>
+            <SelectContent>
+              {view.concepts.map((c) => (
+                <SelectItem key={c.id} value={c.id}>
+                  {c.name}
+                </SelectItem>
+              ))}
+            </SelectContent>
+          </Select>
+        </div>
+      </div>
+      {!admin && (
+        <p className="text-xs text-muted-foreground">
+          Importing into one of the org's concepts is up to an admin.
+        </p>
+      )}
+      {(view.conceptId ?? DEFAULT) !== conceptId && view.configured && (
+        <p className="text-xs text-amber-600">
+          Records already synced stay where they are; syncing starts over in the new place.
+        </p>
+      )}
+    </div>
+  )
+}
+
+/** Each property onto a field (or not imported), then how existing records match. */
+function FieldsStep({
+  view,
+  concept,
+  admin,
+  twoWay,
+  fieldMap,
+  setFieldMap,
+  matchKey,
+  setMatchKey,
+}: {
+  view: SyncMapping
+  concept: Concept
+  admin: boolean
+  /** Tag pushable properties only while the object actually syncs both ways. */
+  twoWay: boolean
+  fieldMap: Record<string, string>
+  setFieldMap: (f: (m: Record<string, string>) => Record<string, string>) => void
+  matchKey: string
+  setMatchKey: (k: string) => void
+}) {
+  const qc = useQueryClient()
   // A property with no fitting field: "+ New field" opens the ordinary field form,
   // prefilled from the property, on the target concept. The field exists once
-  // created (it is the concept's, not the mapping's) — only the mapping waits for Save.
+  // created (it is the concept's, not the mapping's) — only the mapping waits for
+  // the next step.
   const [newFor, setNewFor] = useState<SourceProp | null>(null)
   const createField = useMutation({
     mutationFn: async ({ s, v }: { s: SourceProp; v: FieldFormValue }) => {
-      if (!concept) throw new Error("Choose a concept first")
       const field = (await api.addField({ conceptId: concept.id, ...v })) as { id: string }
       await qc.invalidateQueries({ queryKey: ["sync", "mapping", view.bindingId] })
       // The form allows settings the mapping refuses (a list field, an enum missing
@@ -459,191 +831,115 @@ function MappingForm({
     onSuccess: ({ key, fieldId }) => {
       setNewFor(null)
       setFieldMap((m) => ({ ...m, [key]: fieldId }))
-      setDirty(true)
-      preview.reset()
     },
   })
   const defaultsFor = (s: SourceProp) => {
-    const clash = concept?.fields.some(
-      (f) => f.name.trim().toLowerCase() === s.name.trim().toLowerCase(),
-    )
+    const clash = concept.fields.some((f) => nameKey(f.name) === nameKey(s.name))
     return {
       name: clash ? `${s.name} (${view.connectorLabel})` : s.name,
       kind: s.kind as FieldKind,
       config: s.kind === "enum" ? { options: [...(s.options ?? [])] } : undefined,
     }
   }
-  const edit =
-    <T,>(set: (v: T) => void) =>
-    (v: T) => {
-      set(v)
-      setDirty(true)
-      preview.reset()
-    }
-
-  const mappedKeys = view.source.filter((s) => fieldMap[s.key])
-  const changingConcept = (view.conceptId ?? DEFAULT) !== conceptId
-  const canSave = dirty
-  useEffect(() => {
-    onDirty(dirty)
-    return () => onDirty(false)
-  }, [dirty, onDirty])
+  const mapped = view.source.filter((s) => fieldMap[s.key])
+  const byName = mapByName(concept, view.source, fieldMap)
+  const canMapMore = Object.keys(byName).length > Object.keys(fieldMap).length
+  const things = objectPlural(view.objectType).toLowerCase()
 
   return (
     <>
-      <form
-        className="space-y-4"
-        onSubmit={(e) => {
-          e.preventDefault()
-          save.mutate()
-        }}
-      >
-        <Field
-          label="Import into"
-          hint={admin ? undefined : "Importing into one of the org's concepts is up to an admin."}
-        >
-          <Select value={conceptId} onValueChange={edit(setConceptId)} disabled={!admin}>
-            <SelectTrigger aria-label="Target concept">
-              <SelectValue />
-            </SelectTrigger>
-            <SelectContent>
-              {/* The connector's own concept vs. the org's — the two behave differently
-                (managed + every property, vs. yours + only what you map). */}
-              <SelectGroup>
-                <SelectLabel>Managed by {view.connectorLabel}</SelectLabel>
-                <SelectItem value={DEFAULT}>{view.defaultConceptName}</SelectItem>
-              </SelectGroup>
-              {view.concepts.length > 0 && (
-                <SelectGroup className="mt-2">
-                  <SelectLabel>Your concepts</SelectLabel>
-                  {view.concepts.map((c) => (
-                    <SelectItem key={c.id} value={c.id}>
-                      {c.name}
-                    </SelectItem>
-                  ))}
-                </SelectGroup>
-              )}
-            </SelectContent>
-          </Select>
-        </Field>
-
-        {concept ? (
-          <>
-            <div className="space-y-2">
-              <div className="text-sm font-medium">Properties</div>
-              {view.source.map((s) => {
-                const options = concept.fields.filter((f) => f.accepts.includes(s.key))
-                const taken = new Set(
-                  Object.entries(fieldMap)
-                    .filter(([k]) => k !== s.key)
-                    .map(([, id]) => id),
-                )
-                return (
-                  <div key={s.key} className="flex items-center gap-3 text-sm">
-                    <span className="w-40 shrink-0 truncate">
-                      {s.name}
-                      {twoWay && s.writable && (
-                        <span className="ml-1 text-xs text-muted-foreground">(two-way)</span>
-                      )}
-                    </span>
-                    <ArrowRight className="size-4 shrink-0 text-muted-foreground" />
-                    <Select
-                      value={fieldMap[s.key] ?? NONE}
-                      onValueChange={(v: string) => {
-                        if (v === NEW_FIELD) {
-                          createField.reset()
-                          setNewFor(s)
-                        } else
-                          edit(setFieldMap)((m: Record<string, string>) => {
-                            const next = { ...m }
-                            if (v === NONE) delete next[s.key]
-                            else next[s.key] = v
-                            return next
-                          })
-                      }}
-                    >
-                      <SelectTrigger aria-label={`Field for ${s.name}`} className="flex-1">
-                        <SelectValue />
-                      </SelectTrigger>
-                      <SelectContent>
-                        <SelectItem value={NONE}>Don't import</SelectItem>
-                        {options.map((f) => (
-                          <SelectItem key={f.id} value={f.id} disabled={taken.has(f.id)}>
-                            {f.name}
-                            {f.required ? " *" : ""}
-                          </SelectItem>
-                        ))}
-                        {admin && KINDS_FOR[s.kind] && (
-                          <SelectItem value={NEW_FIELD}>+ New field “{s.name}”</SelectItem>
-                        )}
-                      </SelectContent>
-                    </Select>
-                  </div>
-                )
-              })}
-            </div>
-            <Field
-              label="Match existing records by"
-              hint="A record whose field already holds the same value (case-insensitive) is linked instead of duplicated."
-            >
-              <Select value={matchKey} onValueChange={edit(setMatchKey)}>
-                <SelectTrigger aria-label="Match key">
+      <div className="flex items-center gap-3">
+        <p className="flex-1 text-sm text-muted-foreground">
+          {mapped.length} of {view.source.length} properties mapped. Unmapped ones aren't imported.
+        </p>
+        {canMapMore && (
+          <Button variant="ghost" size="sm" onClick={() => setFieldMap(() => byName)}>
+            Map rest by name
+          </Button>
+        )}
+      </div>
+      <div className="space-y-2">
+        {view.source.map((s) => {
+          const options = concept.fields.filter((f) => f.accepts.includes(s.key))
+          const taken = new Set(
+            Object.entries(fieldMap)
+              .filter(([k]) => k !== s.key)
+              .map(([, id]) => id),
+          )
+          return (
+            <div key={s.key} className="flex items-center gap-3 text-sm">
+              <span
+                className={cn(
+                  "w-44 shrink-0 truncate",
+                  !fieldMap[s.key] && "text-muted-foreground",
+                )}
+              >
+                {s.name}
+                {twoWay && s.writable && (
+                  <span className="ml-1 text-xs text-muted-foreground">(two-way)</span>
+                )}
+              </span>
+              <ArrowRight className="size-4 shrink-0 text-muted-foreground" />
+              <Select
+                value={fieldMap[s.key] ?? NONE}
+                onValueChange={(v: string) => {
+                  if (v === NEW_FIELD) {
+                    createField.reset()
+                    setNewFor(s)
+                  } else
+                    setFieldMap((m) => {
+                      const next = { ...m }
+                      if (v === NONE) delete next[s.key]
+                      else next[s.key] = v
+                      return next
+                    })
+                }}
+              >
+                <SelectTrigger aria-label={`Field for ${s.name}`} className="flex-1">
                   <SelectValue />
                 </SelectTrigger>
                 <SelectContent>
-                  <SelectItem value={NONE}>Don't match — always create</SelectItem>
-                  {mappedKeys.map((s) => (
-                    <SelectItem key={s.key} value={s.key}>
-                      {s.name}
+                  <SelectItem value={NONE}>Not imported</SelectItem>
+                  {options.map((f) => (
+                    <SelectItem key={f.id} value={f.id} disabled={taken.has(f.id)}>
+                      {f.name}
+                      {f.required ? " *" : ""}
                     </SelectItem>
                   ))}
+                  {admin && KINDS_FOR[s.kind] && (
+                    <SelectItem value={NEW_FIELD}>+ New field “{s.name}”</SelectItem>
+                  )}
                 </SelectContent>
               </Select>
-            </Field>
-            <p className="text-xs text-muted-foreground">
-              Mapped fields are kept in sync on linked records (read-only unless two-way). Other
-              fields and records stay yours. A record deleted in {view.connectorLabel} is unlinked,
-              not archived.
-            </p>
-          </>
-        ) : (
-          <p className="text-sm text-muted-foreground">
-            Every property, in a concept {view.connectorLabel} manages (read-only unless two-way).
-          </p>
-        )}
-        {changingConcept && view.conceptId !== null && (
-          <p className="text-xs text-amber-600">
-            Records already synced stay where they are; syncing starts over in the new place.
-          </p>
-        )}
-
-        {preview.data && <PreviewTable rows={preview.data} />}
-
-        <div className="flex items-center gap-3">
-          {(save.error || preview.error) && (
-            <p className="text-sm text-destructive">{setupError(save.error ?? preview.error)}</p>
-          )}
-          {save.isSuccess && !dirty && <p className="text-sm text-muted-foreground">Saved.</p>}
-          <div className="ml-auto flex items-center gap-2">
-            <Button
-              type="button"
-              variant="outline"
-              onClick={() => preview.mutate()}
-              disabled={preview.isPending || (!!concept && mappedKeys.length === 0)}
-            >
-              <Eye className="size-4" />
-              {preview.isPending ? "Loading…" : "Preview"}
-            </Button>
-            <Button
-              type="submit"
-              disabled={save.isPending || !canSave || (!!concept && mappedKeys.length === 0)}
-            >
-              {save.isPending ? "Saving..." : "Save"}
-            </Button>
+            </div>
+          )
+        })}
+      </div>
+      <div className="flex flex-wrap items-center gap-3 border-t pt-4">
+        <div className="min-w-0 flex-1">
+          <div className="text-sm font-medium">
+            Already have some of these {things} in {concept.name}?
+          </div>
+          <div className="text-xs text-muted-foreground">
+            A record whose field holds the same value (case-insensitive) is linked instead of
+            duplicated.
           </div>
         </div>
-      </form>
-      {newFor && concept && (
+        <Select value={matchKey} onValueChange={setMatchKey}>
+          <SelectTrigger aria-label="Match key" className="w-64">
+            <SelectValue />
+          </SelectTrigger>
+          <SelectContent>
+            <SelectItem value={NONE}>Don't match — always create</SelectItem>
+            {mapped.map((s) => (
+              <SelectItem key={s.key} value={s.key}>
+                Match by {s.name}
+              </SelectItem>
+            ))}
+          </SelectContent>
+        </Select>
+      </div>
+      {newFor && (
         <Modal title={`New field on ${concept.name}`} onClose={() => setNewFor(null)}>
           <FieldForm
             concepts={[]}
@@ -662,47 +958,216 @@ function MappingForm({
   )
 }
 
-/** A few remote records as the mapping would bring them in. Nothing is written. */
-function PreviewTable({ rows }: { rows: ReadonlyArray<SyncPreviewRow> }) {
-  if (rows.length === 0)
-    return <p className="text-sm text-muted-foreground">Nothing to preview — no records found.</p>
+/** The saved setup as tiles (each jumps back to its step), direction, and the
+ *  first few records as they'd arrive. */
+function ReviewStep({
+  binding: b,
+  view,
+  onEdit,
+}: {
+  binding: SyncBinding
+  view: SyncMapping
+  onEdit: (step: number) => void
+}) {
+  const qc = useQueryClient()
+  const input = { conceptId: view.conceptId, fieldMap: view.fieldMap, matchKey: view.matchKey }
+  const preview = useQuery({
+    queryKey: ["sync", "preview", view.bindingId, input],
+    queryFn: () => api.previewSyncMapping(view.bindingId, input),
+    staleTime: 0,
+  })
+  const scope = useQuery({
+    queryKey: ["sync", "scope", b.id],
+    queryFn: () => api.getSyncScope(b.id),
+  })
+  const mode = useMutation({
+    mutationFn: (m: SyncBinding["mode"]) => api.setSyncMode(b.id, m),
+    onSuccess: () => qc.invalidateQueries({ queryKey: ["sync"] }),
+  })
+  const concept = view.concepts.find((c) => c.id === view.conceptId)
+  const matchName = view.source.find((s) => s.key === view.matchKey)?.name
+  const mapped = view.source.filter((s) => view.fieldMap[s.key]).map((s) => s.name)
+  const s = scope.data
+  const excluded = s?.picks.filter((p) => !p.included).length ?? 0
+  const tiles: ReadonlyArray<{ label: string; value: string; detail?: string; step: number }> = [
+    {
+      label: "Destination",
+      value: concept ? concept.name : view.defaultConceptName,
+      detail: concept ? "your concept" : "managed by Kahuna",
+      step: 1,
+    },
+    {
+      label: "Fields",
+      value: concept ? `${mapped.length} of ${view.source.length}` : "All",
+      detail: concept ? mapped.join(", ") : "every property, read-only",
+      step: 2,
+    },
+    ...(concept
+      ? [
+          {
+            label: "Existing records",
+            value: matchName ? `Match by ${matchName}` : "Always create",
+            detail: matchName ? "same value → linked" : "no matching",
+            step: 2,
+          },
+        ]
+      : []),
+    {
+      label: "Records",
+      value: !s
+        ? "…"
+        : s.mode === "selected"
+          ? `${s.picks.length - excluded} hand-picked`
+          : s.mode === "newest"
+            ? `Newest ${s.limit}`
+            : "All",
+      detail: [
+        s?.mode === "newest" ? "rolling, by last update" : s?.mode === "all" ? "everything" : null,
+        excluded > 0 && s?.mode !== "selected" ? `${excluded} excluded` : null,
+      ]
+        .filter(Boolean)
+        .join(" · "),
+      step: 3,
+    },
+  ]
+  const rows = preview.data ?? []
+  const linking = rows.filter((r) => r.matches || r.linked).length
   return (
-    <div className="rounded-md border">
-      <div className="border-b px-3 py-2 text-xs font-medium text-muted-foreground">
-        Preview — the newest {rows.length}, nothing is imported
-      </div>
-      <div className="divide-y">
-        {rows.map((r) => (
-          <div key={r.externalId} className="space-y-1 px-3 py-2 text-sm">
-            <div className="flex items-center gap-2 font-medium">
-              <span className="truncate">{r.label}</span>
-              {r.linked ? (
-                <Badge tone="green">Already imported</Badge>
-              ) : r.matches ? (
-                <Badge tone="blue">Links to {r.matches}</Badge>
-              ) : (
-                <Badge tone="gray">New record</Badge>
-              )}
+    <div className="space-y-5">
+      <div className="grid gap-2 sm:grid-cols-2 lg:grid-cols-4">
+        {tiles.map((t) => (
+          <button
+            key={t.label}
+            type="button"
+            onClick={() => onEdit(t.step)}
+            className="group rounded-lg border px-3 py-2.5 text-left transition-colors hover:bg-muted/30"
+          >
+            <div className="flex items-center justify-between text-xs text-muted-foreground">
+              {t.label}
+              <span className="opacity-0 transition-opacity group-hover:opacity-100">Edit</span>
             </div>
-            <div className="flex flex-wrap gap-x-3 gap-y-0.5 text-xs text-muted-foreground">
-              {r.values.map((v) => (
-                <span key={v.field}>
-                  {v.field}: <span className="text-foreground">{show(v.value)}</span>
-                </span>
-              ))}
-            </div>
-          </div>
+            <div className="truncate text-sm font-medium">{t.value}</div>
+            {t.detail ? (
+              <div className="truncate text-xs text-muted-foreground" title={t.detail}>
+                {t.detail}
+              </div>
+            ) : null}
+          </button>
         ))}
       </div>
+
+      <div className="space-y-2">
+        <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
+          <div className="text-sm font-medium">First records to arrive</div>
+          <div className="text-xs text-muted-foreground">
+            {preview.data
+              ? `${rows.length - linking} new · ${linking} linked to existing — nothing is imported yet`
+              : "Nothing is imported yet"}
+          </div>
+        </div>
+        {preview.isPending ? (
+          <Spinner />
+        ) : preview.error ? (
+          <p className="text-sm text-destructive">{setupError(preview.error)}</p>
+        ) : (
+          <PreviewTable rows={rows} />
+        )}
+      </div>
+
+      <div className="flex flex-wrap items-center gap-3 rounded-lg border px-3 py-2.5">
+        <div className="min-w-0 flex-1">
+          <div className="text-sm font-medium">Direction</div>
+          <div className="text-xs text-muted-foreground">
+            {!b.canTwoWay
+              ? `${view.connectorLabel} is the source; synced fields are read-only here.`
+              : b.mode === "two_way"
+                ? `Edits to synced fields here are pushed back to ${view.connectorLabel}.`
+                : `${view.connectorLabel} is the source; synced fields are read-only here.`}
+          </div>
+        </div>
+        {b.canTwoWay ? (
+          <Tabs
+            value={b.mode}
+            onValueChange={(m) => mode.mutate(m as SyncBinding["mode"])}
+            className="gap-0"
+          >
+            <TabsList>
+              <TabsTrigger value="one_way" disabled={mode.isPending}>
+                {view.connectorLabel} → Kahuna
+              </TabsTrigger>
+              <TabsTrigger value="two_way" disabled={mode.isPending}>
+                Both ways
+              </TabsTrigger>
+            </TabsList>
+          </Tabs>
+        ) : (
+          <Badge tone="gray">{view.connectorLabel} → Kahuna</Badge>
+        )}
+      </div>
+      {mode.error && <p className="text-sm text-destructive">{setupError(mode.error)}</p>}
+    </div>
+  )
+}
+
+/** A few remote records as the mapping would bring them in: one column per
+ *  target field, then what happens to each. Nothing is written. */
+function PreviewTable({ rows }: { rows: ReadonlyArray<SyncPreviewRow> }) {
+  if (rows.length === 0)
+    return <p className="text-sm text-muted-foreground">No records found to preview.</p>
+  const columns = [...new Set(rows.flatMap((r) => r.values.map((v) => v.field)))]
+  return (
+    <div className="overflow-x-auto rounded-lg border">
+      <Table>
+        <TableHeader>
+          <TableRow>
+            {columns.map((c) => (
+              <TableHead key={c} className="text-xs">
+                {c}
+              </TableHead>
+            ))}
+            <TableHead className="text-right text-xs">Arrives as</TableHead>
+          </TableRow>
+        </TableHeader>
+        <TableBody>
+          {rows.map((r) => {
+            const byField = new Map(r.values.map((v) => [v.field, v.value]))
+            return (
+              <TableRow key={r.externalId}>
+                {columns.map((c) => {
+                  const text = show(byField.get(c))
+                  return (
+                    <TableCell key={c} className="max-w-56 truncate" title={text}>
+                      {text === "—" ? <span className="text-muted-foreground">—</span> : text}
+                    </TableCell>
+                  )
+                })}
+                <TableCell className="text-right">
+                  {r.linked ? (
+                    <Badge tone="green">Already here</Badge>
+                  ) : r.matches ? (
+                    <Badge tone="blue">Links to {r.matches}</Badge>
+                  ) : (
+                    <Badge tone="gray">New</Badge>
+                  )}
+                </TableCell>
+              </TableRow>
+            )
+          })}
+        </TableBody>
+      </Table>
     </div>
   )
 }
 
 const NEXT_SIZES = ["10", "25", "100"] as const
+const DEFAULT_NEWEST = 25
+/** Mirrors the server's cap (server/integrations/sync.ts MAX_NEWEST). */
+const MAX_NEWEST = 1000
 
 /**
- * Which remote records come in: all of them except exclusions, or only the
- * ones picked — from a newest-first list, or "the next N" at a time.
+ * Which remote records come in: all of them except exclusions, the newest N
+ * (rolling; one that drops out stays, frozen), or only the ones picked — from a
+ * newest-first list, or "the next N" at a time.
  */
 function RecordsSection({ binding }: { binding: SyncBinding }) {
   const qc = useQueryClient()
@@ -714,7 +1179,8 @@ function RecordsSection({ binding }: { binding: SyncBinding }) {
     qc.invalidateQueries({ queryKey: KEYS.bindings })
   }
   const setMode = useMutation({
-    mutationFn: (mode: SyncScope["mode"]) => api.setSyncScopeMode(binding.id, mode),
+    mutationFn: ({ mode, limit }: { mode: SyncScope["mode"]; limit?: number }) =>
+      api.setSyncScopeMode(binding.id, mode, limit),
     onSuccess: refresh,
   })
   const [nextSize, setNextSize] = useState<string>("25")
@@ -726,6 +1192,7 @@ function RecordsSection({ binding }: { binding: SyncBinding }) {
     mutationFn: (changes: ReadonlyArray<SyncPickChange>) => api.setSyncPicks(binding.id, changes),
     onSuccess: refresh,
   })
+  const [limitText, setLimitText] = useState<string | null>(null)
 
   if (scope.isPending) return <Spinner />
   if (scope.error) return <p className="text-sm text-destructive">{scope.error.message}</p>
@@ -733,31 +1200,47 @@ function RecordsSection({ binding }: { binding: SyncBinding }) {
   const excluded = s.picks.filter((p) => !p.included)
   const selected = s.picks.filter((p) => p.included)
   const error = setMode.error ?? next.error ?? picks.error
+  const things = objectPlural(binding.objectType).toLowerCase()
+  const limit = limitText ?? String(s.limit ?? DEFAULT_NEWEST)
+  const limitN = Number(limit)
+  const limitOk = Number.isInteger(limitN) && limitN >= 1 && limitN <= MAX_NEWEST
+  const saveLimit = () => {
+    if (limitOk && limitN !== s.limit)
+      setMode.mutate({ mode: "newest", limit: limitN }, { onSuccess: () => setLimitText(null) })
+  }
 
   return (
     <div className="space-y-4">
       <div className="flex flex-wrap items-center gap-3">
         <Tabs
           value={s.mode}
-          onValueChange={(m) => setMode.mutate(m as SyncScope["mode"])}
+          onValueChange={(m) =>
+            setMode.mutate({
+              mode: m as SyncScope["mode"],
+              limit: m === "newest" ? (s.limit ?? DEFAULT_NEWEST) : undefined,
+            })
+          }
           className="gap-0"
         >
           <TabsList>
             <TabsTrigger value="all" disabled={setMode.isPending}>
-              All records
+              All
+            </TabsTrigger>
+            <TabsTrigger value="newest" disabled={setMode.isPending || !s.canBrowse}>
+              Newest
             </TabsTrigger>
             <TabsTrigger value="selected" disabled={setMode.isPending || !s.canBrowse}>
-              Only selected
+              Hand-picked
             </TabsTrigger>
           </TabsList>
         </Tabs>
         <span className="text-sm text-muted-foreground">
           {s.imported} imported
-          {s.mode === "all"
-            ? excluded.length > 0
+          {s.mode === "selected"
+            ? ` · ${selected.length} selected`
+            : excluded.length > 0
               ? ` · ${excluded.length} excluded`
-              : ""
-            : ` · ${selected.length} selected`}
+              : ""}
         </span>
         {s.mode === "selected" && s.canBrowse && (
           <div className="ml-auto flex items-center gap-2">
@@ -785,11 +1268,37 @@ function RecordsSection({ binding }: { binding: SyncBinding }) {
           </div>
         )}
       </div>
-      <p className="text-xs text-muted-foreground">
-        {s.mode === "all"
-          ? `Everything in ${binding.connectorLabel} is imported, except records you untick or stop syncing from the record page.`
-          : `Only ticked records are imported. Unticking one archives it here (or unlinks it, in your own concept).`}
-      </p>
+
+      {s.mode === "newest" ? (
+        <div className="space-y-1">
+          <div className="flex flex-wrap items-center gap-2 text-sm">
+            Keep the
+            <Input
+              type="number"
+              min={1}
+              max={MAX_NEWEST}
+              value={limit}
+              onChange={(e) => setLimitText(e.target.value)}
+              onBlur={saveLimit}
+              onKeyDown={(e) => e.key === "Enter" && saveLimit()}
+              aria-label="How many"
+              className="h-8 w-24"
+            />
+            most recently updated {things} in sync.
+          </div>
+          <p className="text-xs text-muted-foreground">
+            {limitOk
+              ? `It rolls forward as ${binding.connectorLabel} changes. One that drops out stays here as it is and stops updating.`
+              : `A whole number from 1 to ${MAX_NEWEST}.`}
+          </p>
+        </div>
+      ) : (
+        <p className="text-xs text-muted-foreground">
+          {s.mode === "all"
+            ? `Everything in ${binding.connectorLabel} is imported, except records you untick or stop syncing from the record page.`
+            : `Only ticked records are imported. Unticking one archives it here (or unlinks it, in your own concept).`}
+        </p>
+      )}
       {next.data && (
         <p className="text-sm text-muted-foreground">
           {next.data.added === 0 ? "Nothing new to add." : `Added ${next.data.added}.`}
@@ -797,23 +1306,24 @@ function RecordsSection({ binding }: { binding: SyncBinding }) {
       )}
       {error && <p className="text-sm text-destructive">{setupError(error)}</p>}
 
-      {s.canBrowse ? (
-        <RemoteList
-          binding={binding}
-          mode={s.mode}
-          busy={picks.isPending}
-          onPick={(c) => picks.mutate([c])}
-        />
-      ) : (
-        s.mode === "all" &&
-        excluded.length === 0 && (
-          <p className="text-sm text-muted-foreground">
-            Nothing excluded. Use “Stop syncing” on a record to leave it out.
-          </p>
-        )
-      )}
+      {s.mode !== "newest" &&
+        (s.canBrowse ? (
+          <RemoteList
+            binding={binding}
+            mode={s.mode}
+            busy={picks.isPending}
+            onPick={(c) => picks.mutate([c])}
+          />
+        ) : (
+          s.mode === "all" &&
+          excluded.length === 0 && (
+            <p className="text-sm text-muted-foreground">
+              Nothing excluded. Use “Stop syncing” on a record to leave it out.
+            </p>
+          )
+        ))}
 
-      {s.mode === "all" && excluded.length > 0 && (
+      {s.mode !== "selected" && excluded.length > 0 && (
         <details className="rounded-md border px-3 py-2 text-sm" open={!s.canBrowse}>
           <summary className="cursor-pointer font-medium">Excluded ({excluded.length})</summary>
           <div className="mt-2 divide-y">
