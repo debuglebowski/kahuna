@@ -95,6 +95,11 @@ export const scopeFor = (ref: ConnectionRef, connector: string) =>
 
 // ── bindings ──────────────────────────────────────────────────────────────────
 
+export type ScopeMode = "all" | "selected" | "newest"
+
+/** The most a "newest" scope keeps in sync. */
+export const MAX_NEWEST = 1000
+
 export interface Binding {
   readonly id: string
   readonly orgId: string
@@ -106,8 +111,13 @@ export interface Binding {
   /** Source key matching existing records of a member's concept (see mapping.ts). */
   readonly matchKey: string | null
   readonly mode: "one_way" | "two_way"
-  /** "all" = every remote object but excluded picks; "selected" = included picks only. */
-  readonly scopeMode: "all" | "selected"
+  /** "all" = every remote object but excluded picks; "selected" = included picks
+   *  only; "newest" = the `scopeLimit` most recently updated, but excluded picks. */
+  readonly scopeMode: ScopeMode
+  /** "newest": how many. */
+  readonly scopeLimit: number | null
+  /** "newest": the external ids in that top N, as of the last pull's start. */
+  readonly scopeIds: ReadonlyArray<string> | null
   /** Off until a member enables it: no pulls, fetches or pushes. */
   readonly enabled: boolean
   readonly cursor: PullCursor | null
@@ -138,7 +148,9 @@ interface BindingRow {
   field_map: Record<string, string>
   match_key: string | null
   mode: "one_way" | "two_way"
-  scope_mode: "all" | "selected"
+  scope_mode: ScopeMode
+  scope_limit: number | null
+  scope_ids: string[] | null
   enabled: boolean
   cursor: PullCursor | null
   last_sync_at: Date | null
@@ -157,6 +169,8 @@ const toBinding = (r: BindingRow): Binding => ({
   matchKey: r.match_key ?? null,
   mode: r.mode,
   scopeMode: r.scope_mode ?? "all",
+  scopeLimit: r.scope_limit ?? null,
+  scopeIds: r.scope_ids ?? null,
   enabled: r.enabled ?? false,
   cursor: r.cursor,
   lastSyncAt: r.last_sync_at,
@@ -559,9 +573,14 @@ export const runPull = async (
   bindingId: string,
   budgetMs = PULL_TIME_BUDGET_MS,
 ): Promise<PullResult> => {
-  const { binding, connector, object, conn, ref } = await loadContext(bindingId)
+  const ctx = await loadContext(bindingId)
+  const { connector, object, conn, ref } = ctx
   // Turned off since it was queued: nothing to do.
-  if (!isLive(binding)) return { done: true, applied: 0, failed: 0, archived: 0 }
+  if (!isLive(ctx.binding)) return { done: true, applied: 0, failed: 0, archived: 0 }
+  // A fresh run: roll the "newest" set forward first (a resumed run keeps its own).
+  const binding = ctx.binding.cursor?.run
+    ? ctx.binding
+    : await refreshNewest(ctx.binding, object, conn)
   const fullEveryMs = connector.sync?.fullEveryMs ?? DEFAULT_FULL_MS
   const cursor: PullCursor = binding.cursor ?? {}
   const due =
@@ -592,9 +611,11 @@ export const runPull = async (
     )
     for (const ext of page.records) {
       try {
-        // Outside the binding's Records scope: never created, and let go if linked.
+        // Outside the binding's Records scope: never created, and let go if linked
+        // — or, out of a "newest" top N, kept as it is.
         if (!wanted.has(ext.externalId)) {
-          await applyRemoteDeletion(binding, ref, ext.externalId)
+          if (binding.scopeMode === "newest") await freeze(binding, ext.externalId)
+          else await applyRemoteDeletion(binding, ref, ext.externalId)
           continue
         }
         await applyRemote(binding, ref, ext)
@@ -672,6 +693,7 @@ export const runFetch = async (bindingId: string, externalId: string): Promise<v
   const ext = await object.fetchOne(conn, externalId)
   if (ext && (await inScope(binding, [externalId])).has(externalId))
     await applyRemote(binding, ref, ext)
+  else if (ext && binding.scopeMode === "newest") await freeze(binding, externalId)
   else await applyRemoteDeletion(binding, ref, externalId)
 }
 
@@ -690,12 +712,69 @@ export const inScope = async (
     [binding.id, externalIds],
   )
   const pick = new Map(picks.rows.map((r) => [r.external_id, r.included]))
+  const newest = new Set(binding.scopeIds ?? [])
   return new Set(
     externalIds.filter((id) =>
-      binding.scopeMode === "selected" ? pick.get(id) === true : pick.get(id) !== false,
+      binding.scopeMode === "selected"
+        ? pick.get(id) === true
+        : binding.scopeMode === "newest"
+          ? newest.has(id) && pick.get(id) !== false
+          : pick.get(id) !== false,
     ),
   )
 }
+
+/**
+ * "newest": the `scopeLimit` most recently updated remote objects that aren't
+ * excluded, read from the connector's newest-first list and saved on the
+ * binding. Recomputed as each pull starts, so the set rolls forward.
+ */
+export const refreshNewest = async (
+  binding: Binding,
+  object: AnySyncObject,
+  conn: unknown,
+): Promise<Binding> => {
+  if (binding.scopeMode !== "newest") return binding
+  if (!object.browse) throw new SyncFatal(`${binding.objectType} can't list its records`)
+  const want = Math.max(0, Math.min(MAX_NEWEST, binding.scopeLimit ?? 0))
+  const excluded = new Set(
+    (
+      await pool.query<{ external_id: string }>(
+        `SELECT external_id FROM integration_pick WHERE binding_id = $1 AND NOT included`,
+        [binding.id],
+      )
+    ).rows.map((r) => r.external_id),
+  )
+  const ids: string[] = []
+  let page: string | null = null
+  // Bounded: a list that is mostly excluded still ends.
+  for (let i = 0; i < Math.ceil(want / 100) + 20 && ids.length < want; i++) {
+    const res = await object.browse(conn, { search: null, page, limit: 100 })
+    for (const r of res.records) {
+      if (ids.length >= want) break
+      if (!excluded.has(r.externalId) && !ids.includes(r.externalId)) ids.push(r.externalId)
+    }
+    if (!res.nextPage) break
+    page = res.nextPage
+  }
+  await pool.query(
+    `UPDATE integration_binding SET scope_ids = $2::jsonb, updated_at = now() WHERE id = $1`,
+    [binding.id, JSON.stringify(ids)],
+  )
+  return { ...binding, scopeIds: ids }
+}
+
+/**
+ * "newest": a linked object that fell out of the top N is frozen — its record
+ * stays, linked, and simply stops updating. Marked seen, so a full pull's sweep
+ * doesn't mistake it for deleted upstream.
+ */
+const freeze = (binding: Binding, externalId: string) =>
+  pool.query(
+    `UPDATE integration_link SET seen_at = now()
+      WHERE binding_id = $1 AND external_id = $2 AND remote_deleted_at IS NULL`,
+    [binding.id, externalId],
+  )
 
 // ── jobs ──────────────────────────────────────────────────────────────────────
 

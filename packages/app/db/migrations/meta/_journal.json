@@ -337,6 +337,13 @@
       "when": 1796674046657,
       "tag": "0047_event_via",
       "breakpoints": true
+    },
+    {
+      "idx": 48,
+      "version": "7",
+      "when": 1796827692255,
+      "tag": "0048_sync_scope_newest",
+      "breakpoints": true
     }
   ]
 }

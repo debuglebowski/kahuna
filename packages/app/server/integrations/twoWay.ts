@@ -237,6 +237,14 @@ export const runPush = async (bindingId: string, linkId: string): Promise<PushRe
          ON CONFLICT (binding_id, external_id) DO UPDATE SET included = true`,
         [binding.id, binding.orgId, ext.externalId],
       )
+    // "newest": it is the newest now — in the top N until the next pull rolls it.
+    if (binding.scopeMode === "newest")
+      await pool.query(
+        `UPDATE integration_binding
+            SET scope_ids = COALESCE(scope_ids, '[]'::jsonb) || jsonb_build_array($2::text)
+          WHERE id = $1`,
+        [binding.id, ext.externalId],
+      )
     await clear()
     await applyRemote(binding, ref, ext)
     return { pushed: [...writable.values()], conflicts: [], created: ext.externalId }

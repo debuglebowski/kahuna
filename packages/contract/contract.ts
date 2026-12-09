@@ -1435,7 +1435,7 @@ export type TaskRecord = typeof TaskRecord.Type
 
 export const SyncMode = Schema.Literals(["one_way", "two_way"])
 export type SyncMode = typeof SyncMode.Type
-export const SyncScopeMode = Schema.Literals(["all", "selected"])
+export const SyncScopeMode = Schema.Literals(["all", "selected", "newest"])
 export type SyncScopeMode = typeof SyncScopeMode.Type
 
 export const SyncBinding = Schema.Struct({
@@ -1526,6 +1526,8 @@ export type SyncPreviewRow = typeof SyncPreviewRow.Type
 /** Which remote objects a synced object brings in. */
 export const SyncScope = Schema.Struct({
   mode: SyncScopeMode,
+  /** "newest": how many of the most recently updated stay in sync. */
+  limit: Schema.NullOr(Schema.Number),
   canBrowse: Schema.Boolean,
   imported: Schema.Number,
   picks: Schema.Array(
@@ -3666,7 +3668,12 @@ export class KahunaRpcs extends RpcGroup.make(
     error: RpcError,
   }),
   Rpc.make("setSyncScopeMode", {
-    payload: { bindingId: Schema.String, mode: SyncScopeMode },
+    payload: {
+      bindingId: Schema.String,
+      mode: SyncScopeMode,
+      /** "newest" only: how many (1–1000). */
+      limit: Schema.optional(Schema.NullOr(Schema.Number)),
+    },
     success: Schema.Void,
     error: RpcError,
   }),

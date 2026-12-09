@@ -1309,8 +1309,8 @@ const HandlersLive = ServerRpcs.toLayer(
     previewSyncMapping: ({ bindingId, conceptId, fieldMap, matchKey }) =>
       integration((c) => integrations.preview(c, bindingId, { conceptId, fieldMap, matchKey })),
     getSyncScope: ({ bindingId }) => integration((c) => integrations.getScope(c, bindingId)),
-    setSyncScopeMode: ({ bindingId, mode }) =>
-      integration((c) => integrations.putScopeMode(c, bindingId, mode)),
+    setSyncScopeMode: ({ bindingId, mode, limit }) =>
+      integration((c) => integrations.putScopeMode(c, bindingId, mode, limit ?? null)),
     browseSyncRemote: ({ bindingId, search, page }) =>
       integration((c) =>
         integrations.browse(c, bindingId, { search: search ?? null, page: page ?? null }),

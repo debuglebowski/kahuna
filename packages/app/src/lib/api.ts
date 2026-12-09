@@ -925,8 +925,8 @@ export const api = {
   ): Promise<ReadonlyArray<SyncPreviewRow>> =>
     call((c) => c.previewSyncMapping({ bindingId: id, ...input })),
   getSyncScope: (id: string): Promise<SyncScope> => call((c) => c.getSyncScope({ bindingId: id })),
-  setSyncScopeMode: (id: string, mode: SyncScope["mode"]): Promise<void> =>
-    call((c) => c.setSyncScopeMode({ bindingId: id, mode })),
+  setSyncScopeMode: (id: string, mode: SyncScope["mode"], limit?: number): Promise<void> =>
+    call((c) => c.setSyncScopeMode({ bindingId: id, mode, limit: limit ?? null })),
   browseSyncRemote: (
     id: string,
     q: { readonly search?: string; readonly page?: string | null },

@@ -266,6 +266,60 @@ describe("Records scope", () => {
     expect(await t.live()).toHaveLength(5)
   })
 
+  it("newest: keeps the N most recently updated; one that drops out stays, frozen", async () => {
+    const t = await setup()
+    t.put("a", "Acme")
+    t.put("b", "Beta")
+    t.put("c", "Corp")
+    expect(await code(setScopeMode(t.orgId, t.binding.id, "newest", 0))).toBe("BAD_LIMIT")
+    expect(await code(setScopeMode(t.orgId, t.binding.id, "newest", 1001))).toBe("BAD_LIMIT")
+    await setScopeMode(t.orgId, t.binding.id, "newest", 2)
+    expect(await scopeView(t.orgId, t.binding.id)).toMatchObject({ mode: "newest", limit: 2 })
+    const names = async () => (await t.live()).map((r) => r.state[t.nameField]).sort()
+
+    await runPull(t.binding.id)
+    expect(await names()).toEqual(["Beta", "Corp"])
+
+    // Acme is updated upstream: it rolls in, Beta drops out — and stays, frozen.
+    t.put("a", "Acme 2")
+    t.store.set("b", { ...t.store.get("b")!, name: "Beta changed" }) // no newer: still out
+    await runPull(t.binding.id)
+    expect(await names()).toEqual(["Acme 2", "Beta", "Corp"])
+
+    // A full pull's deletion sweep doesn't mistake the frozen one for deleted.
+    await pool.query(
+      `UPDATE integration_binding SET cursor = '{}'::jsonb, last_full_sync_at = NULL WHERE id = $1`,
+      [t.binding.id],
+    )
+    await runPull(t.binding.id)
+    expect(await names()).toEqual(["Acme 2", "Beta", "Corp"])
+    // Nor does fetching it one-off: still frozen.
+    await runFetch(t.binding.id, "b")
+    expect(await names()).toEqual(["Acme 2", "Beta", "Corp"])
+
+    // Deleted upstream (on a full pull) is still archived — and Beta, back in the
+    // top 2, catches up.
+    t.store.delete("c")
+    await pool.query(
+      `UPDATE integration_binding SET cursor = '{}'::jsonb, last_full_sync_at = NULL WHERE id = $1`,
+      [t.binding.id],
+    )
+    await runPull(t.binding.id)
+    expect(await names()).toEqual(["Acme 2", "Beta changed"])
+
+    // Excluding lets go, even a frozen one; an excluded one never counts toward N.
+    expect(await setPicks(t.orgId, t.binding.id, [{ externalId: "b", state: "exclude" }])).toEqual({
+      fetched: 0,
+      released: 1,
+    })
+    expect(await names()).toEqual(["Acme 2"])
+    t.put("d", "Delta")
+    await setPicks(t.orgId, t.binding.id, [{ externalId: "a", state: "exclude" }])
+    await runPull(t.binding.id)
+    expect((await bindingById(t.binding.id))!.scopeIds).toEqual(["d"])
+    expect(await names()).toEqual(["Delta"])
+  })
+
   it("lists remote objects newest first with their status, and searches", async () => {
     const t = await setup()
     t.put("a", "Acme", "acme.com")

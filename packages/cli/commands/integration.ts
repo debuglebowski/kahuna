@@ -335,10 +335,13 @@ enable each with \`kahuna integration enable zero.company\`.`,
   {
     path: "integration update",
     summary: "Change an object's sync mode or records scope",
-    usage: "integration update <object> [--mode one-way|two-way] [--scope all|selected]",
+    usage:
+      "integration update <object> [--mode one-way|two-way] [--scope all|selected|newest] [--limit N]",
     help: `--mode two-way pushes edits made here back to the provider (where it can).
---scope selected imports only the records you pick (\`integration record add\`).`,
-    options: { mode: { type: "string" }, scope: { type: "string" } },
+--scope selected imports only the records you pick (\`integration record add\`).
+--scope newest --limit N keeps the N most recently updated in sync; one that
+  drops out stays as it is and stops updating.`,
+    options: { mode: { type: "string" }, scope: { type: "string" }, limit: { type: "string" } },
     run: async (ctx) => {
       const mode = str(ctx.flags.mode)?.replace("-", "_")
       const scope = str(ctx.flags.scope)
@@ -346,8 +349,13 @@ enable each with \`kahuna integration enable zero.company\`.`,
         throw new CliError("Nothing to change.", EXIT.usage, "Pass --mode and/or --scope.")
       if (mode !== undefined && mode !== "one_way" && mode !== "two_way")
         throw new CliError("--mode is one-way or two-way.", EXIT.usage)
-      if (scope !== undefined && scope !== "all" && scope !== "selected")
-        throw new CliError("--scope is all or selected.", EXIT.usage)
+      if (scope !== undefined && scope !== "all" && scope !== "selected" && scope !== "newest")
+        throw new CliError("--scope is all, selected or newest.", EXIT.usage)
+      const limit = str(ctx.flags.limit) === undefined ? undefined : Number(ctx.flags.limit)
+      if (scope === "newest" && (limit === undefined || !Number.isInteger(limit) || limit < 1))
+        throw new CliError("--scope newest needs --limit N (a whole number).", EXIT.usage)
+      if (limit !== undefined && scope !== "newest")
+        throw new CliError("--limit goes with --scope newest.", EXIT.usage)
       await withApi(async (api) => {
         const b = await bindingArg(api, ctx)
         if (ctx.flags["dry-run"]) {
@@ -355,7 +363,10 @@ enable each with \`kahuna integration enable zero.company\`.`,
           return
         }
         if (mode) await api.call((c) => c.setSyncMode({ bindingId: b.id, mode }))
-        if (scope) await api.call((c) => c.setSyncScopeMode({ bindingId: b.id, mode: scope }))
+        if (scope)
+          await api.call((c) =>
+            c.setSyncScopeMode({ bindingId: b.id, mode: scope, limit: limit ?? null }),
+          )
         note(`Updated ${refOf(b)}.`)
       })
     },

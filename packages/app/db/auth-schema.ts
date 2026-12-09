@@ -1175,9 +1175,14 @@ export const integrationBinding = pgTable(
     // existing record to link instead of creating a duplicate (e.g. "domain").
     matchKey: text("match_key"),
     mode: text("mode").notNull().default("one_way"),
-    // Which remote objects sync: "all" (minus excluded picks) or "selected"
-    // (only included picks). See integration_pick.
+    // Which remote objects sync: "all" (minus excluded picks), "selected"
+    // (only included picks; see integration_pick) or "newest" (the scope_limit
+    // most recently updated, minus excluded picks).
     scopeMode: text("scope_mode").notNull().default("all"),
+    // "newest" only: how many remote objects stay in sync.
+    scopeLimit: integer("scope_limit"),
+    // "newest" only: the external ids in that top N, refreshed as each pull starts.
+    scopeIds: jsonb("scope_ids").$type<string[]>(),
     // Off until a member turns it on: connecting never imports by itself — they
     // set Fields / Records, preview, then enable. Off = no pulls, fetches or pushes.
     enabled: boolean("enabled").notNull().default(false),

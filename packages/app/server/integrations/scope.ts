@@ -9,7 +9,9 @@ import {
   enqueueFetch,
   inScope,
   isMemberConcept,
+  MAX_NEWEST,
   objectOf,
+  type ScopeMode,
 } from "./sync"
 
 /**
@@ -17,6 +19,8 @@ import {
  *
  *   all       every remote object, minus the ones a member excluded (the default)
  *   selected  only the ones a member picked (a demo, a trial, "25 at a time")
+ *   newest    the N most recently updated, minus excluded ones; it rolls forward
+ *             each pull, and one that falls out stays as it is (frozen, not let go)
  *
  * Picks live in `integration_pick`. An object leaving the scope is let go like a
  * remote deletion (archived in the connector's own concept, unlinked in a
@@ -109,6 +113,8 @@ export interface ScopePick {
 
 export interface ScopeView {
   readonly mode: Binding["scopeMode"]
+  /** "newest": how many stay in sync. */
+  readonly limit: number | null
   /** Remote objects can be listed and picked (the connector has `browse`). */
   readonly canBrowse: boolean
   /** Remote objects synced right now. */
@@ -143,6 +149,7 @@ export const scopeView = async (orgId: string, bindingId: string): Promise<Scope
   )
   return {
     mode: binding.scopeMode,
+    limit: binding.scopeLimit,
     canBrowse: Boolean(object.browse),
     imported: imported.rows[0]?.n ?? 0,
     picks: picks.rows.map((p) => ({
@@ -155,17 +162,25 @@ export const scopeView = async (orgId: string, bindingId: string): Promise<Scope
 }
 
 /**
- * Switch between all and selected. Going to "selected" keeps what is already
- * synced (every linked object becomes a pick) — nothing disappears until a member
- * unpicks it. Either way the next pull re-applies the scope to everything.
+ * Switch the Records scope. Going to "selected" keeps what is already synced
+ * (every linked object becomes a pick) — nothing disappears until a member
+ * unpicks it. "newest" needs a list to read the newest from and a limit; what
+ * falls outside it stays, frozen. Either way the next pull re-applies the scope.
  */
 export const setScopeMode = async (
   orgId: string,
   bindingId: string,
-  mode: Binding["scopeMode"],
+  mode: ScopeMode,
+  limit: number | null = null,
 ): Promise<void> => {
-  const { binding } = await load(orgId, bindingId)
-  if (mode === binding.scopeMode) return
+  const { binding, object } = await load(orgId, bindingId)
+  const n = mode === "newest" ? Math.floor(limit ?? Number.NaN) : null
+  if (mode === "newest") {
+    if (!object.browse) throw new MappingInvalid("BROWSE_UNSUPPORTED")
+    if (n === null || !Number.isFinite(n) || n < 1 || n > MAX_NEWEST)
+      throw new MappingInvalid("BAD_LIMIT", String(MAX_NEWEST))
+  }
+  if (mode === binding.scopeMode && (mode !== "newest" || n === binding.scopeLimit)) return
   await assertIdle(binding.id)
   if (mode === "selected")
     await pool.query(
@@ -176,8 +191,11 @@ export const setScopeMode = async (
       [binding.id],
     )
   await pool.query(
-    `UPDATE integration_binding SET scope_mode = $2, updated_at = now() WHERE id = $1`,
-    [binding.id, mode],
+    `UPDATE integration_binding
+        SET scope_mode = $2, scope_limit = COALESCE($3, scope_limit), scope_ids = NULL,
+            updated_at = now()
+      WHERE id = $1`,
+    [binding.id, mode, n],
   )
   const updated = await bindingById(binding.id)
   if (updated) await restartPull(updated)
@@ -237,6 +255,7 @@ export const setPicks = async (
 
   const wanted = await inScope(binding, ids)
   const linked = await liveLinks(binding.id, ids)
+  const excludedNow = new Set(changes.filter((c) => c.state === "exclude").map((c) => c.externalId))
   const ref = connector.ref(conn)
   let fetched = 0
   let released = 0
@@ -247,6 +266,9 @@ export const setPicks = async (
         if ((await enqueueFetch(binding, id)) !== null) fetched++
       }
     } else if (linked.has(id)) {
+      // "newest": only an exclusion lets go; anything else out of the top N is
+      // frozen, as a pull would leave it.
+      if (binding.scopeMode === "newest" && !excludedNow.has(id)) continue
       await applyRemoteDeletion(binding, ref, id)
       released++
     }

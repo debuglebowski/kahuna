@@ -210,8 +210,9 @@ export const getScope = async (caller: SyncCaller, bindingId: string) =>
 export const putScopeMode = async (
   caller: SyncCaller,
   bindingId: string,
-  mode: "all" | "selected",
-) => setScopeMode(caller.orgId, (await ownBinding(caller, bindingId)).id, mode)
+  mode: "all" | "selected" | "newest",
+  limit: number | null = null,
+) => setScopeMode(caller.orgId, (await ownBinding(caller, bindingId)).id, mode, limit)
 
 export const browse = async (
   caller: SyncCaller,
