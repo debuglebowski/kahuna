@@ -1306,6 +1306,36 @@ function RecordsSection({ binding }: { binding: SyncBinding }) {
       )}
       {error && <p className="text-sm text-destructive">{setupError(error)}</p>}
 
+      {s.mode === "selected" && selected.length > 0 && (
+        // The remote list is newest first, so a pick made a while ago is pages
+        // down — list the picks themselves, or "N selected" points at nothing.
+        <details className="rounded-md border px-3 py-2 text-sm" open>
+          <summary className="cursor-pointer font-medium">Selected ({selected.length})</summary>
+          <div className="mt-2 max-h-64 divide-y overflow-y-auto">
+            {selected.map((p) => (
+              <Label
+                key={p.externalId}
+                className="flex cursor-pointer items-center gap-3 py-1.5 font-normal"
+              >
+                <Checkbox
+                  checked
+                  disabled={picks.isPending}
+                  onCheckedChange={() =>
+                    picks.mutate([{ externalId: p.externalId, state: "clear" }])
+                  }
+                />
+                <span className="min-w-0 flex-1 truncate text-foreground">{p.label}</span>
+                {p.linked ? (
+                  <Badge tone="green">Imported</Badge>
+                ) : (
+                  <Badge tone="blue">Queued</Badge>
+                )}
+              </Label>
+            ))}
+          </div>
+        </details>
+      )}
+
       {s.mode !== "newest" &&
         (s.canBrowse ? (
           <RemoteList
