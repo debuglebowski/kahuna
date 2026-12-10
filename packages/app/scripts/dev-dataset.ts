@@ -5,8 +5,12 @@ import {
   ConceptService,
   type DashboardBody,
   DashboardService,
+  defaultHomeBody,
   FieldService,
+  isEmptyDashboardBody,
   RecordService,
+  type SidebarSection,
+  SidebarViewService,
 } from "#engine"
 import { runEngineOrThrow, systemScope } from "../server/runtime"
 import { nameKey, seedKahuna, seedStarterConcepts } from "../server/seed/seed"
@@ -33,11 +37,13 @@ import {
  *   - brings names up to date: concepts seeded under a former name
  *     (CompanyContact → Contact, …) and snake_case fields (`works_at` → "Works at")
  *   - gives Company / Contact a field per Zero/Apollo/Clay attribute, adds Deal
- *     (Zero deals) and Meeting (Google Calendar events)
+ *     (Zero deals) and Meeting (empty — a Google Calendar sync target)
  *   - gives every concept without a record view a standard one (details, document,
  *     connections | notes/tasks/activity tabs, files) — managed concepts excepted,
  *     they render their own read-only view
- *   - seeds a small, linked sample graph — once (skipped if Company has records)
+ *   - fills the org home if it is still the old empty canvas
+ *   - puts every concept dashboard in the shared sidebar, wearing its concept's icon
+ *   - seeds small, linked sample records into every concept that has none
  *
  * Concepts are found by their immutable slug, fields by `nameKey` (case, spaces
  * and `_` ignored), so re-running only fills gaps. Every write goes through the use-cases (event-sourced), never SQL.
@@ -377,20 +383,95 @@ const program = Effect.gen(function* () {
     log.push(`record view for ${c.name}`)
   }
 
-  // 4. Sample graph — once.
-  const company = bySlug.get("company")!
-  if ((yield* listRecords(company.id, { limit: 1 })).length > 0) {
-    log.push("sample records exist — skipped")
-    return log
+  // 3c. Home: orgs made before the home had a default layout got an empty one.
+  const home = (yield* dashboards.list()).find((d) => d.ownerId === null)
+  if (home && isEmptyDashboardBody(home.body)) {
+    yield* dashboards.update({ id: home.id, body: defaultHomeBody() })
+    log.push(`filled ${home.name}`)
   }
-  const fid = (slug: string, name: string) => fieldIds.get(slug)!.get(nameKey(name))!
-  const make = (slug: string, values: Record<string, unknown>) =>
-    createRecord(
-      bySlug.get(slug)!.id,
-      Object.fromEntries(Object.entries(values).map(([k, v]) => [fid(slug, k), v])),
+
+  // 3d. Every concept dashboard wears its concept's icon (`createConcept` makes the
+  //     dashboard before the icon is set), and every shared dashboard is in the
+  //     shared sidebar — the sidebar snapshots dashboards when it is first made,
+  //     so Deal / Meeting, created later, never showed up.
+  const iconByName = new Map(
+    ((yield* concepts.list()) as ReadonlyArray<ConceptRow & { icon: string | null }>).map(
+      (c) => [c.name, c.icon] as const,
+    ),
+  )
+  const pages = yield* dashboards.list()
+  for (const d of pages) {
+    const icon = iconByName.get(d.name)
+    if (d.ownerId === null && d.icon === null && icon) {
+      yield* dashboards.update({ id: d.id, icon })
+      log.push(`icon for ${d.name} dashboard`)
+    }
+  }
+  const sidebars = yield* SidebarViewService
+  const shared = (yield* sidebars.list()).find((v) => v.ownerId === null)
+  if (shared) {
+    const placed = new Set(shared.body.sections.flatMap((x) => x.entryIds))
+    const missing = pages.filter((d) => d.ownerId === null && !d.hidden && !placed.has(d.id))
+    if (missing.length > 0) {
+      const sections = [...shared.body.sections]
+      const named = sections.findIndex((x) => x.id === "dashboards")
+      const target = named >= 0 ? named : sections.length - 1
+      const section = sections[target] as SidebarSection
+      sections[target] = {
+        ...section,
+        entryIds: [...section.entryIds, ...missing.map((d) => d.id)],
+      }
+      yield* sidebars.update({ id: shared.id, body: { sections } })
+      log.push(`sidebar: + ${missing.map((d) => d.name).join(", ")}`)
+    }
+  }
+
+  // 4. Sample records — per concept, only while that concept has none, so a
+  //    concept the integrations filled is left alone and the rest still get data.
+  //    Links point at the sample records made here, or at existing ones.
+  const conceptByName = new Map(
+    ((yield* concepts.list()) as ReadonlyArray<ConceptRow>).map((c) => [c.name, c] as const),
+  )
+  const fieldCache = new Map<string, ReadonlyArray<FieldRow>>()
+  const fieldOf = (concept: string, name: string) =>
+    Effect.gen(function* () {
+      const c = conceptByName.get(concept)!
+      if (!fieldCache.has(c.id))
+        fieldCache.set(c.id, (yield* fieldsSvc.listFields(c.id)) as ReadonlyArray<FieldRow>)
+      const f = fieldCache.get(c.id)!.find((x) => nameKey(x.name) === nameKey(name))
+      if (!f) return yield* Effect.die(`no field ${concept}.${name}`)
+      return f.id
+    })
+  const isEmpty = (concept: string) =>
+    Effect.map(
+      listRecords(conceptByName.get(concept)!.id, { limit: 1 }),
+      (rows) => rows.length === 0,
     )
-  const link = (slug: string, field: string, fromVersionId: string, toRecordId: string) =>
-    createRelation({ fieldId: fid(slug, field), fromId: fromVersionId, toRecordId })
+  const existing = (concept: string, n: number) =>
+    Effect.map(listRecords(conceptByName.get(concept)!.id, { limit: n }), (rows) =>
+      rows.map((r) => r.recordId),
+    )
+  const make = (concept: string, values: Record<string, unknown>) =>
+    Effect.gen(function* () {
+      const state: Record<string, unknown> = {}
+      for (const [k, v] of Object.entries(values)) {
+        if (v !== null && v !== undefined) state[yield* fieldOf(concept, k)] = v
+      }
+      return yield* createRecord(conceptByName.get(concept)!.id, state)
+    })
+  const link = (concept: string, field: string, fromVersionId: string, toRecordId?: string) =>
+    Effect.gen(function* () {
+      if (!toRecordId) return
+      yield* createRelation({
+        fieldId: yield* fieldOf(concept, field),
+        fromId: fromVersionId,
+        toRecordId,
+      })
+    })
+  const me = actor !== "system" ? actor : null
+  const made: string[] = []
+  const pick = (ids: ReadonlyArray<string>, i: number) =>
+    ids.length > 0 ? ids[i % ids.length] : undefined
 
   const companies = [
     ["Northwind Freight", "northwind-freight.test", "Logistics", 420, "Gothenburg", "Sweden"],
@@ -399,96 +480,159 @@ const program = Effect.gen(function* () {
     ["Halvard Energy", "halvard-energy.test", "Energy", 260, "Copenhagen", "Denmark"],
     ["Kestrel Robotics", "kestrel-robotics.test", "Manufacturing", 40, "Helsinki", "Finland"],
   ] as const
-  const co: Record<string, string> = {}
-  for (const [name, domain, industry, employees, city, country] of companies) {
-    const r = yield* make("company", {
-      name,
-      domain,
-      website: `https://${domain}`,
-      industry,
-      employees,
-      city,
-      country,
-      description: `${name} — sample company for integration testing.`,
-    })
-    co[name] = r.recordId
-  }
+  let co: string[] = []
+  if (yield* isEmpty("Company")) {
+    for (const [name, domain, industry, employees, city, country] of companies) {
+      const r = yield* make("Company", {
+        name,
+        domain,
+        website: `https://${domain}`,
+        industry,
+        employees,
+        city,
+        country,
+        description: `${name} — sample company for integration testing.`,
+      })
+      co.push(r.recordId)
+    }
+    made.push(`${companies.length} companies`)
+  } else co = [...(yield* existing("Company", companies.length))]
 
+  // [name, email, job title, company index, reports-to index]
   const people = [
-    ["Ingrid Sol", "ingrid@northwind-freight.test", "CEO", "Northwind Freight", null],
-    ["Mats Ek", "mats@northwind-freight.test", "Head of Ops", "Northwind Freight", "Ingrid Sol"],
-    ["Ava Lind", "ava@bluefin-analytics.test", "CTO", "Bluefin Analytics", null],
-    ["Noah Berg", "noah@bluefin-analytics.test", "Engineer", "Bluefin Analytics", "Ava Lind"],
-    ["Sara Dahl", "sara@copperleaf-health.test", "COO", "Copperleaf Health", null],
-    ["Erik Holm", "erik@halvard-energy.test", "Procurement", "Halvard Energy", null],
-    ["Lea Moss", "lea@kestrel-robotics.test", "Founder", "Kestrel Robotics", null],
+    ["Ingrid Sol", "ingrid@northwind-freight.test", "CEO", 0, null],
+    ["Mats Ek", "mats@northwind-freight.test", "Head of Ops", 0, 0],
+    ["Ava Lind", "ava@bluefin-analytics.test", "CTO", 1, null],
+    ["Noah Berg", "noah@bluefin-analytics.test", "Engineer", 1, 2],
+    ["Sara Dahl", "sara@copperleaf-health.test", "COO", 2, null],
+    ["Erik Holm", "erik@halvard-energy.test", "Procurement", 3, null],
+    ["Lea Moss", "lea@kestrel-robotics.test", "Founder", 4, null],
   ] as const
-  const person: Record<string, string> = {}
-  for (const [name, email, jobTitle, at, boss] of people) {
-    const r = yield* make("companycontact", { name, email, job_title: jobTitle })
-    person[name] = r.recordId
-    yield* link("companycontact", "works_at", r.id, co[at]!)
-    if (boss) yield* link("companycontact", "reports_to", r.id, person[boss]!)
+  let person: string[] = []
+  if (yield* isEmpty("Contact")) {
+    for (const [name, email, jobTitle, at, boss] of people) {
+      const r = yield* make("Contact", { name, email, "Job title": jobTitle })
+      person.push(r.recordId)
+      yield* link("Contact", "Works at", r.id, pick(co, at))
+      if (boss !== null) yield* link("Contact", "Reports to", r.id, person[boss])
+    }
+    made.push(`${people.length} contacts`)
+  } else person = [...(yield* existing("Contact", people.length))]
+
+  if (yield* isEmpty("Deal")) {
+    const deals = [
+      ["Northwind — fleet rollout", "Negotiation", "in-progress", 120000, 0.6, "2027-02-15"],
+      ["Bluefin — pilot", "Qualified", "lead", 15000, 0.2, "2027-03-01"],
+      ["Copperleaf — renewal", "Closed won", "won", 48000, 1, "2026-11-20"],
+      ["Halvard — expansion", "Proposal", "in-progress", 75000, 0.4, "2027-01-30"],
+      ["Kestrel — starter", "Closed lost", "lost", 6000, 0, "2026-10-05"],
+    ] as const
+    for (const [i, [name, stage, stageType, value, confidence, close]] of deals.entries()) {
+      const r = yield* make("Deal", {
+        name,
+        stage,
+        "Stage type": stageType,
+        value,
+        confidence,
+        "Close date": close,
+        owner: me,
+      })
+      yield* link("Deal", "Company", r.id, pick(co, i))
+    }
+    made.push(`${deals.length} deals`)
   }
 
-  const deals = [
-    [
-      "Northwind — fleet rollout",
-      "Negotiation",
-      "in-progress",
-      120000,
-      60,
-      "2027-02-15",
-      "Northwind Freight",
-    ],
-    ["Bluefin — pilot", "Qualified", "lead", 15000, 20, "2027-03-01", "Bluefin Analytics"],
-    ["Copperleaf — renewal", "Closed won", "won", 48000, 100, "2026-11-20", "Copperleaf Health"],
-    ["Halvard — expansion", "Proposal", "in-progress", 75000, 40, "2027-01-30", "Halvard Energy"],
-    ["Kestrel — starter", "Closed lost", "lost", 6000, 0, "2026-10-05", "Kestrel Robotics"],
-  ] as const
-  for (const [name, stage, stageType, value, confidence, close, at] of deals) {
-    const r = yield* make("deal", {
-      name,
-      stage,
-      stage_type: stageType,
-      value,
-      confidence,
-      close_date: close,
-      ...(actor !== "system" ? { owner: actor } : {}),
-    })
-    yield* link("deal", "company", r.id, co[at]!)
+  if (yield* isEmpty("Note")) {
+    const notes = [
+      ["Wants SSO before signing.", "2026-11-28"],
+      ["Pilot scope agreed: 2 teams.", "2026-12-02"],
+    ] as const
+    for (const [i, [body, on]] of notes.entries()) {
+      const r = yield* make("Note", { body, "Noted on": on, author: me })
+      yield* link("Note", "About", r.id, pick(co, i))
+    }
+    made.push(`${notes.length} notes`)
   }
 
-  const notes = [
-    ["Wants SSO before signing.", "2026-11-28", "Northwind Freight"],
-    ["Pilot scope agreed: 2 teams.", "2026-12-02", "Bluefin Analytics"],
-  ] as const
-  for (const [body, on, at] of notes) {
-    const r = yield* make("companynote", {
-      body,
-      noted_on: on,
-      ...(actor !== "system" ? { author: actor } : {}),
-    })
-    yield* link("companynote", "about", r.id, co[at]!)
+  // Meeting gets NO sample rows: it is the target for Google Calendar's
+  // "your own concept" sync, so anything in it should have come from Calendar.
+
+  let templates: string[] = []
+  if (yield* isEmpty("Agreement Template")) {
+    const rows = [
+      ["Master Services Agreement", "msa", "active", 3],
+      ["Data Processing Agreement", "dpa", "active", 2],
+      ["Mutual NDA", "nda", "draft", 1],
+    ] as const
+    for (const [name, docType, status, version] of rows) {
+      const r = yield* make("Agreement Template", {
+        name,
+        "Doc type": docType,
+        status,
+        version,
+        owner: me,
+      })
+      templates.push(r.recordId)
+    }
+    made.push(`${rows.length} agreement templates`)
+  } else templates = [...(yield* existing("Agreement Template", 3))]
+
+  if (yield* isEmpty("Agreement")) {
+    const rows = [
+      ["Northwind Freight — MSA", "active", "2026-03-01", "2028-02-28", 1, 0],
+      ["Bluefin Analytics — DPA", "draft", null, null, 1, 1],
+      ["Copperleaf Health — MSA", "expired", "2024-01-01", "2025-12-31", 2, 0],
+    ] as const
+    for (const [i, [title, status, effective, expiry, version, template]] of rows.entries()) {
+      const r = yield* make("Agreement", {
+        title,
+        status,
+        "Effective date": effective,
+        "Expiry date": expiry,
+        version,
+        owner: me,
+      })
+      yield* link("Agreement", "Based on", r.id, pick(templates, template))
+      yield* link("Agreement", "For", r.id, pick(co, i))
+      yield* link("Agreement", "Signed by", r.id, pick(person, i * 2))
+    }
+    made.push(`${rows.length} agreements`)
   }
 
-  const meetings = [
-    ["Northwind QBR", "2026-12-10T09:00:00Z", "2026-12-10T10:00:00Z", "Video", "Northwind Freight"],
-    [
-      "Bluefin pilot kickoff",
-      "2026-12-12T13:00:00Z",
-      "2026-12-12T13:30:00Z",
-      "Stockholm office",
-      "Bluefin Analytics",
-    ],
-  ] as const
-  for (const [title, starts, ends, location, at] of meetings) {
-    const r = yield* make("meeting", { title, starts_at: starts, ends_at: ends, location })
-    yield* link("meeting", "company", r.id, co[at]!)
+  if (yield* isEmpty("Policy")) {
+    const rows = [
+      ["Information security policy", "security", "published", 4, "2026-01-15", "2027-01-15"],
+      ["Privacy policy", "privacy", "review", 2, null, "2027-03-01"],
+      ["Travel & expense policy", "finance", "draft", 1, null, null],
+    ] as const
+    for (const [title, category, status, version, effective, reviewDue] of rows) {
+      yield* make("Policy", {
+        title,
+        category,
+        status,
+        version,
+        "Effective date": effective,
+        "Review due": reviewDue,
+        owner: me,
+        "Approved by": status === "published" ? me : null,
+      })
+    }
+    made.push(`${rows.length} policies`)
   }
-  log.push(
-    `sample: ${companies.length} companies, ${people.length} contacts, ${deals.length} deals, ${notes.length} notes, ${meetings.length} meetings`,
-  )
+
+  if (yield* isEmpty("Runbook")) {
+    const rows = [
+      ["Incident response", "incident", "published", "2027-02-01"],
+      ["New hire onboarding", "onboarding", "review", "2027-01-10"],
+      ["Production deploy", "deploy", "draft", null],
+    ] as const
+    for (const [title, category, status, reviewDue] of rows) {
+      yield* make("Runbook", { title, category, status, "Review due": reviewDue, owner: me })
+    }
+    made.push(`${rows.length} runbooks`)
+  }
+
+  log.push(made.length > 0 ? `sample: ${made.join(", ")}` : "sample records exist — skipped")
   return log
 })
 

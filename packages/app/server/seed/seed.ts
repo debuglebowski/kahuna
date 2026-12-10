@@ -130,5 +130,16 @@ export const seedStarterConcepts = Effect.gen(function* () {
     }
   }
 
+  // Name records by their title field, unless the org already chose one.
+  for (const spec of kahunaSpec) {
+    if (!spec.title) continue
+    const concept = yield* concepts.getById(idByName.get(spec.name)!)
+    if (concept.titleFieldId) continue
+    const field = (yield* fields.listFields(concept.id)).find(
+      (f) => nameKey(f.name) === nameKey(spec.title!),
+    )
+    if (field) yield* concepts.setTitleField(concept.id, field.id)
+  }
+
   return { concepts: kahunaSpec.length }
 })

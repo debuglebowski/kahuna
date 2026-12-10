@@ -47,6 +47,8 @@ export interface ConceptSpec {
   /** Display color: a hex from the web app's pill palette (see `PILL_COLORS`);
    *  tints the concept's records in the relationship graph. */
   readonly color?: string
+  /** The field that names a record (set as the concept's title field). */
+  readonly title?: string
   readonly fields: ReadonlyArray<FieldSpec>
 }
 
@@ -75,6 +77,7 @@ export const kahunaSpec: ReadonlyArray<ConceptSpec> = [
     description: "A customer or counterparty — the hub of the graph.",
     icon: "🏢",
     color: "#3b82f6",
+    title: "Name",
     fields: [{ name: "Name", kind: "text" }],
   },
   {
@@ -84,6 +87,7 @@ export const kahunaSpec: ReadonlyArray<ConceptSpec> = [
     description: "A person at a company.",
     icon: "lucide:Contact",
     color: "#10b981",
+    title: "Name",
     fields: [
       { name: "Name", kind: "text" },
       { name: "Email", kind: "text", config: { format: "email" }, icon: "✉️" },
@@ -110,6 +114,7 @@ export const kahunaSpec: ReadonlyArray<ConceptSpec> = [
     description: "A freeform note about a company.",
     icon: "📝",
     color: "#f59e0b",
+    title: "Body",
     fields: [
       { name: "Body", kind: "text" },
       { name: "Noted on", kind: "date", icon: "📅" },
@@ -129,6 +134,7 @@ export const kahunaSpec: ReadonlyArray<ConceptSpec> = [
     description: "A master template that agreements are executed from.",
     icon: "📋",
     color: "#8b5cf6",
+    title: "Name",
     fields: [
       { name: "Name", kind: "text" },
       { name: "Doc type", kind: "enum", config: { options: ["msa", "dpa", "nda", "sow"] } },
@@ -151,6 +157,7 @@ export const kahunaSpec: ReadonlyArray<ConceptSpec> = [
     description: "An executed agreement — based on a template, for a company.",
     icon: "lucide:FileText",
     color: "#6366f1",
+    title: "Title",
     fields: [
       { name: "Title", kind: "text" },
       {
@@ -197,6 +204,7 @@ export const kahunaSpec: ReadonlyArray<ConceptSpec> = [
     description: "An internal governance policy with a review cadence.",
     icon: "🛡️",
     color: "#f43f5e",
+    title: "Title",
     fields: [
       { name: "Title", kind: "text" },
       {
@@ -232,6 +240,7 @@ export const kahunaSpec: ReadonlyArray<ConceptSpec> = [
     description: "An internal operational runbook with a review cadence.",
     icon: "lucide:BookOpen",
     color: "#14b8a6",
+    title: "Title",
     fields: [
       { name: "Title", kind: "text" },
       {
