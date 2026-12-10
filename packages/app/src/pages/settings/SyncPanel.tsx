@@ -236,17 +236,7 @@ function SyncSummary({
                 <Settings2 className="size-4" />
                 Edit setup
               </Button>
-              {b.enabled ? (
-                <Button
-                  variant="outline"
-                  size="sm"
-                  onClick={() => sync.mutate()}
-                  disabled={sync.isPending || sync.isSuccess}
-                >
-                  <RefreshCw className="size-4" />
-                  {sync.isSuccess ? "Queued" : "Sync now"}
-                </Button>
-              ) : (
+              {!b.enabled && (
                 <Button size="sm" onClick={() => toggle.mutate(true)} disabled={toggle.isPending}>
                   <Play className="size-4" />
                   {toggle.isPending ? "Resuming…" : "Resume"}
@@ -260,10 +250,20 @@ function SyncSummary({
                 </DropdownMenuTrigger>
                 <DropdownMenuContent align="end">
                   {b.enabled && (
-                    <DropdownMenuItem onSelect={() => toggle.mutate(false)}>
-                      <Pause className="size-4" />
-                      Pause
-                    </DropdownMenuItem>
+                    <>
+                      {/* Syncing runs on its own; this only skips the wait. */}
+                      <DropdownMenuItem
+                        disabled={sync.isPending || sync.isSuccess}
+                        onSelect={() => sync.mutate()}
+                      >
+                        <RefreshCw className="size-4" />
+                        {sync.isSuccess ? "Sync queued" : "Sync now"}
+                      </DropdownMenuItem>
+                      <DropdownMenuItem onSelect={() => toggle.mutate(false)}>
+                        <Pause className="size-4" />
+                        Pause
+                      </DropdownMenuItem>
+                    </>
                   )}
                   <DropdownMenuItem variant="destructive" onSelect={onReset}>
                     <Eraser className="size-4" />
