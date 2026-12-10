@@ -4,6 +4,7 @@ import { emptyPolicy, type PolicySet } from "../domain/access"
 import type { DashboardBody, DashboardWidget } from "../domain/types"
 import { ConceptService } from "../services/ConceptService"
 import { DashboardService } from "../services/DashboardService"
+import { SidebarViewService } from "../services/SidebarViewService"
 import { newOrgId, testLayer } from "./harness"
 
 const empty: DashboardBody = { widgets: [] }
@@ -530,4 +531,51 @@ describe("dashboard access: rules over the owner_id default", () => {
     )
     expect(seen.map((d) => d.id)).not.toContain(shared.id)
   })
+
+  it.effect("a new dashboard lands in the sidebar views it belongs to", () =>
+    Effect.gen(function* () {
+      const dash = yield* DashboardService
+      const views = yield* SidebarViewService
+      // The shared default view snapshots the dashboards that exist when it is made.
+      const shared = (yield* views.list()).find((v) => v.ownerId === null)!
+      const mine = yield* views.create({
+        name: "Mine",
+        scope: "personal",
+        body: { sections: [{ id: "s", title: null, icon: null, entryIds: [] }] },
+      })
+      const placed = (id: string) =>
+        Effect.map(views.list(), (all) => ({
+          shared: all
+            .find((v) => v.id === shared.id)!
+            .body.sections.find((x) => x.id === "dashboards")!
+            .entryIds.filter((e) => e === id).length,
+          mine: all
+            .find((v) => v.id === mine.id)!
+            .body.sections.flatMap((x) => x.entryIds)
+            .filter((e) => e === id).length,
+        }))
+
+      const org = yield* dash.create({ name: "Pipeline", scope: "org", body: empty })
+      expect(yield* placed(org.id)).toEqual({ shared: 1, mine: 0 })
+
+      const personal = yield* dash.create({ name: "Scratch", scope: "personal", body: empty })
+      expect(yield* placed(personal.id)).toEqual({ shared: 0, mine: 1 })
+
+      // Sharing it adds it to the shared view — once, however often it is saved.
+      yield* dash.update({ id: personal.id, scope: "org" })
+      yield* dash.update({ id: personal.id, name: "Scratchpad" })
+      expect((yield* placed(personal.id)).shared).toBe(1)
+
+      // Record views are not sidebar entries.
+      const concept = yield* Effect.flatMap(ConceptService, (c) => c.create({ name: "Gadget" }))
+      const record = yield* dash.create({
+        name: "Gadget view",
+        scope: "org",
+        body: empty,
+        kind: "record",
+        conceptId: concept.id,
+      })
+      expect(yield* placed(record.id)).toEqual({ shared: 0, mine: 0 })
+    }).pipe(Effect.provide(testLayer(newOrgId()))),
+  )
 })

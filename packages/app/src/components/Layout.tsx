@@ -33,7 +33,12 @@ import {
   useRegisterCollection,
 } from "../lib/collections"
 import { ConceptIcon } from "../lib/icons"
-import { DEFAULT_VIEW, type ResolvedSection, useResolvedView } from "../lib/sidebarViews"
+import {
+  DEFAULT_VIEW,
+  type ResolvedSection,
+  useDashboards,
+  useResolvedView,
+} from "../lib/sidebarViews"
 import { useLiveSync } from "../lib/useLiveSync"
 import { useSafetyRefetch } from "../lib/useSafetyRefetch"
 import { cn } from "../lib/utils"
@@ -196,6 +201,18 @@ export function Layout({ children }: { children: ReactNode }) {
   useRegisterCollection(KEY.concepts, conceptsCollection)
   useRegisterCollection(KEY.views, sidebarViewsCollection)
   const { data: views } = useLiveQuery((q) => q.from({ v: sidebarViewsCollection }))
+  // The server places a new (or newly shared) dashboard into the sidebar views in
+  // the same write, but that write emits no live event — so when the dashboards
+  // list gains or loses one, re-read the views too.
+  const dashboardIds = useDashboards()
+    .map((d) => d.id)
+    .join()
+  const seenDashboards = useRef<string | null>(null)
+  useEffect(() => {
+    if (seenDashboards.current !== null && seenDashboards.current !== dashboardIds)
+      void sidebarViewsCollection.utils.refetch()
+    seenDashboards.current = dashboardIds
+  }, [dashboardIds])
 
   // Pager shows non-hidden views, ordered by `position` — the same order the
   // Settings → Sidebar list uses (and what drag-reorder there persists).

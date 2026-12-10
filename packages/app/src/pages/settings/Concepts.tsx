@@ -117,6 +117,8 @@ export function Concepts() {
       setNewName("")
       refetchConcepts()
       refetchGraph()
+      // The new concept comes with its own dashboard (now also in the sidebar).
+      qc.invalidateQueries({ queryKey: ["dashboards"] })
       navigate(`/settings/concepts/${c.id}`)
     },
   })

@@ -206,6 +206,54 @@ export class DashboardService extends Context.Service<DashboardService>()(
           return allowed ? row : null
         })
 
+      /**
+       * Put a page dashboard into the sidebar views it belongs to — the shared views
+       * for an org dashboard, the owner's own views for a personal one — so it shows
+       * up without anyone placing it by hand. A view that already lists it anywhere
+       * is left alone (so a dashboard someone removed from a view stays removed only
+       * until its scope changes again). Appended to the "Dashboards" section, else
+       * the last section, else a new one. Same transaction as the write that calls it.
+       */
+      const placeInSidebars = (orgId: string, dashboardId: string, ownerId: string | null) =>
+        Effect.gen(function* () {
+          const views = yield* sql<{
+            readonly id: string
+            readonly body: {
+              readonly sections?: ReadonlyArray<{
+                readonly id: string
+                readonly entryIds: ReadonlyArray<string>
+              }>
+            }
+          }>`
+            SELECT id, body FROM sidebar_views
+            WHERE org_id = ${orgId}
+              AND ${ownerId === null ? sql`owner_id IS NULL` : sql`owner_id = ${ownerId}`}
+            FOR UPDATE`
+          for (const view of views) {
+            const sections = [...(view.body.sections ?? [])]
+            if (sections.some((x) => x.entryIds.includes(dashboardId))) continue
+            const named = sections.findIndex((x) => x.id === "dashboards")
+            const at = named >= 0 ? named : sections.length - 1
+            if (at < 0) {
+              sections.push({
+                id: "dashboards",
+                title: "Dashboards",
+                icon: null,
+                entryIds: [dashboardId],
+              } as (typeof sections)[number])
+            } else {
+              sections[at] = {
+                ...sections[at]!,
+                entryIds: [...sections[at]!.entryIds, dashboardId],
+              }
+            }
+            yield* sql`
+              UPDATE sidebar_views
+              SET body = ${JSON.stringify({ ...view.body, sections })}::jsonb, updated_at = now()
+              WHERE org_id = ${orgId} AND id = ${view.id}`
+          }
+        })
+
       const create = (input: {
         readonly name: string
         readonly icon?: string | null
@@ -245,6 +293,7 @@ export class DashboardService extends Context.Service<DashboardService>()(
                       ${JSON.stringify(input.body)}::jsonb)
               RETURNING *`
             const dashboard = toDashboard(rows[0]!)
+            if (!isRecord) yield* placeInSidebars(orgId, dashboard.id, ownerId)
             return dashboard
           }),
         )
@@ -313,6 +362,9 @@ export class DashboardService extends Context.Service<DashboardService>()(
               WHERE org_id = ${orgId} AND id = ${input.id}
               RETURNING *`
             const dashboard = toDashboard(rows[0]!)
+            // Shared ↔ personal moves it to a different set of views.
+            if (cur.kind !== "record" && ownerId !== cur.owner_id)
+              yield* placeInSidebars(orgId, dashboard.id, ownerId)
             return dashboard
           }),
         )
