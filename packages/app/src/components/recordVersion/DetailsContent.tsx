@@ -1,6 +1,8 @@
 import type { MouseEvent } from "react"
+import { Link } from "react-router-dom"
 import { api } from "../../lib/api"
 import { FieldValueCell } from "../../lib/fieldDisplay"
+import { recordHref } from "../../lib/recordHref"
 import { showValue } from "../../lib/utils"
 import type { SaveCell } from "../InlineCellEditor"
 import { DetailFieldEditor } from "./DetailFieldEditor"
@@ -51,7 +53,16 @@ export function DetailsBody({ ctx }: { ctx: RecordVersionCtx }) {
   return (
     <dl className="divide-y divide-border text-sm">
       {fields.map((f) =>
-        f.kind === "file" ? (
+        f.kind === "relation" ? (
+          // A link isn't part of the record's state — it's an edge, so its value
+          // comes from the record's connections. Edited in the Connections panel.
+          <div key={f.id} className="flex items-start justify-between gap-4 px-6 py-2">
+            <dt className="shrink-0 text-muted-foreground">{f.name}</dt>
+            <dd className="min-w-0 text-right">
+              <RelationLinks ctx={ctx} field={f} />
+            </dd>
+          </div>
+        ) : f.kind === "file" ? (
           // A file property edits on its own terms: the files hang off the record
           // lineage (not the version), so it's live even on a published version —
           // and no row-click forwarding, which would fire the first file action.
@@ -92,5 +103,37 @@ export function DetailsBody({ ctx }: { ctx: RecordVersionCtx }) {
         </div>
       ))}
     </dl>
+  )
+}
+
+/** The records a relation field points at, each a link to its record page. */
+function RelationLinks({
+  ctx,
+  field,
+}: {
+  ctx: RecordVersionCtx
+  field: RecordVersionCtx["fields"][number]
+}) {
+  const edges = ctx.related.filter((r) => r.direction === "out" && r.fieldId === field.id)
+  if (edges.length === 0) return <span className="text-muted-foreground">—</span>
+  const dashboard = field.config.recordDashboardId ?? null
+  return (
+    <span className="flex flex-wrap justify-end gap-x-2 gap-y-0.5">
+      {edges.map((r) =>
+        r.recordVersion ? (
+          <Link
+            key={r.relationId}
+            to={recordHref(r.recordVersion.id, { dashboard })}
+            className="truncate text-foreground underline-offset-4 hover:underline"
+          >
+            {r.label}
+          </Link>
+        ) : (
+          <span key={r.relationId} className="truncate italic text-muted-foreground">
+            {r.label}
+          </span>
+        ),
+      )}
+    </span>
   )
 }
