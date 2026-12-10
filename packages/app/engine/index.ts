@@ -98,7 +98,11 @@ export {
 } from "./services/attachmentSql"
 export { ComputedFields } from "./services/ComputedFields"
 export { ConceptService } from "./services/ConceptService"
-export { DashboardService } from "./services/DashboardService"
+export {
+  DashboardService,
+  defaultHomeBody,
+  isEmptyDashboardBody,
+} from "./services/DashboardService"
 export {
   type AppendInput,
   EVENT_CHANNEL,

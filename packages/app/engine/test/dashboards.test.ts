@@ -27,7 +27,15 @@ describe("dashboards (DashboardService)", () => {
       const home = first[0]!
       expect(home.ownerId).toBeNull()
       expect(home.name).toBe("Home")
-      expect(home.body.widgets).toEqual([])
+      // Starts with a greeting, the caller's tasks and the members — nothing that
+      // needs a concept, since a new org has none.
+      const types: string[] = []
+      const walk = (n: { type?: string; children?: ReadonlyArray<unknown> }) => {
+        if (n.children) for (const c of n.children) walk(c as typeof n)
+        else if (n.type) types.push(n.type)
+      }
+      walk(home.body as Parameters<typeof walk>[0])
+      expect(types).toEqual(["welcome", "tasks", "members"])
       // Calling again never double-seeds.
       const second = yield* dash.list()
       expect(second.length).toBe(1)

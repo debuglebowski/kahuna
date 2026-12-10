@@ -13,11 +13,34 @@ import { ResourceRulesService } from "./ResourceRulesService"
 import { type DashboardRow, toDashboard } from "./rows"
 
 /**
- * The built-in Default dashboard's content. Seeded empty (no widgets) so the
- * org's home (`/`) is never blank but stays a clean canvas; the user fills it
- * via the editor.
+ * The org home's starting content: a greeting across the top, then the caller's
+ * tasks beside the people in the org. Nothing in it names a concept — a new org
+ * has none — so it is useful on day one and stays valid whatever gets built
+ * later. Fresh widget ids on every call; edit it like any other dashboard.
  */
-const DEFAULT_DASHBOARD_BODY: DashboardBody = { widgets: [] }
+export const defaultHomeBody = (): DashboardBody => {
+  const dim = { unit: "fr", value: 1, min: 6 } as const
+  const widget = (type: string) => ({ id: crypto.randomUUID(), type, title: null, w: dim, h: dim })
+  return {
+    direction: "col",
+    children: [
+      // A fixed band (tiles), so the greeting doesn't grow with the window.
+      { ...widget("welcome"), h: { unit: "tiles", value: 6 } },
+      {
+        id: crypto.randomUUID(),
+        type: "group",
+        direction: "row",
+        w: dim,
+        h: dim,
+        children: [{ ...widget("tasks"), w: { ...dim, value: 2 } }, widget("members")],
+      },
+    ],
+  } as unknown as DashboardBody
+}
+
+/** True when a dashboard body holds no widget at all (either body shape). */
+export const isEmptyDashboardBody = (body: DashboardBody): boolean =>
+  (body.widgets?.length ?? 0) === 0 && (body.children?.length ?? 0) === 0
 
 /**
  * CRUD for Dashboards — configurable widget canvases. Mirrors SidebarViewService
@@ -44,7 +67,7 @@ export class DashboardService extends Context.Service<DashboardService>()(
         const rows = yield* sql<{ readonly id: string }>`
           INSERT INTO dashboards (org_id, owner_id, name, icon, position, body)
           SELECT ${orgId}, NULL, 'Home', 'lucide:LayoutDashboard', 0,
-                 ${JSON.stringify(DEFAULT_DASHBOARD_BODY)}::jsonb
+                 ${JSON.stringify(defaultHomeBody())}::jsonb
           WHERE NOT EXISTS (
             SELECT 1 FROM dashboards
             WHERE org_id = ${orgId} AND owner_id IS NULL AND concept_id IS NULL
