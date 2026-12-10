@@ -366,6 +366,9 @@ export class RecordService extends Context.Service<RecordService>()("engine/Reco
         // record delete below. (Outbound rows are keyed by record version id and are gone
         // with the record version rows already.)
         yield* sql`DELETE FROM mentions WHERE org_id = ${orgId} AND target_record_id = ${recordId}`
+        // Removed (archived) links into the lineage still FK it — see purge.
+        yield* sql`DELETE FROM relations
+          WHERE org_id = ${orgId} AND archived_at IS NOT NULL AND to_record_id = ${recordId}`
         yield* sql`DELETE FROM records WHERE org_id = ${orgId} AND id = ${recordId}`
         return refs
       })
@@ -867,6 +870,14 @@ export class RecordService extends Context.Service<RecordService>()("engine/Reco
             const concept = yield* concepts.getById(recordVersion.conceptId)
             // Outbound mention rows hang off this version and hold an FK to it.
             yield* sql`DELETE FROM mentions WHERE org_id = ${orgId} AND from_version_id = ${recordVersion.id}`
+            // So do REMOVED links: unlinking archives the relation row rather than
+            // deleting it, and that row still holds an FK to this version — without
+            // this, unlink-then-delete fails with a constraint error. Live links were
+            // refused above, so only archived ones can remain.
+            yield* sql`DELETE FROM relations
+              WHERE org_id = ${orgId} AND archived_at IS NOT NULL
+                AND (from_id = ${recordVersion.id} OR to_id = ${recordVersion.id}
+                     OR to_version_id = ${recordVersion.id})`
             yield* sql`DELETE FROM record_versions WHERE org_id = ${orgId} AND id = ${recordVersion.id}`
             // Remove the lineage row when this was its last version — otherwise an
             // empty `records` row would linger and block the concept's purge via FK.

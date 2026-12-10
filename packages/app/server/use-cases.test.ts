@@ -1242,3 +1242,38 @@ describe("deleting a concept takes its own dashboard with it", () => {
     expect(after).toEqual(expect.arrayContaining(["Both", "Gizmo"]))
   })
 })
+
+describe("deleting a record whose link was removed", () => {
+  it("unlink, then delete either end — no constraint error", async () => {
+    const org = randomUUID()
+    await run(org, seedKahuna)
+    const from = (await run(org, createConcept("Visit"))) as WithId
+    const to = (await run(org, createConcept("Site"))) as WithId
+    const rel = (await run(
+      org,
+      addField({
+        conceptId: from.id,
+        name: "Site",
+        kind: "relation",
+        config: { target: to.id, cardinality: "one" },
+      }),
+    )) as WithId
+    const site = (await run(org, createRecord(to.id, {}))) as WithId & { recordId: string }
+    const visit = (await run(org, createRecord(from.id, {}))) as WithId
+    const link = (await run(
+      org,
+      uc.createRelation({ fieldId: rel.id, fromId: visit.id, toRecordId: site.recordId }),
+    )) as WithId
+
+    // A live link still blocks — block, never cascade.
+    await expect(run(org, deleteRecordVersion(visit.id))).rejects.toMatchObject({
+      _tag: "RecordVersionInUse",
+    })
+
+    await run(org, uc.removeRelation(link.id))
+    await run(org, deleteRecordVersion(site.id))
+    await run(org, deleteRecordVersion(visit.id))
+    expect(await run(org, listRecords(from.id, { includeArchived: true }))).toEqual([])
+    expect(await run(org, listRecords(to.id, { includeArchived: true }))).toEqual([])
+  })
+})
