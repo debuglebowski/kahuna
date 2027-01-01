@@ -1,6 +1,6 @@
 {
   "name": "@kahunalabs/app",
-  "version": "0.0.19",
+  "version": "0.0.22",
   "private": true,
   "license": "MIT",
   "description": "The Kahuna deployment: Bun server, React SPA, domain engine and the one migration set.",
@@ -29,7 +29,7 @@
   "dependencies": {
     "@azure/identity": "^4.14.1",
     "@azure/storage-blob": "^12.34.0",
-    "@better-auth/sso": "1.7.14",
+    "@better-auth/sso": "1.7.16",
     "@dagrejs/dagre": "3.1.1",
     "@dnd-kit/core": "^6.3.1",
     "@dnd-kit/sortable": "^10.0.0",
@@ -37,6 +37,7 @@
     "@effect/sql-pg": "4.0.5",
     "@fontsource-variable/geist": "^5.3.0",
     "@kahunalabs/contract": "workspace:*",
+    "@normain/idp-role-contract": "file:../../vendor/normain-idp-role-contract-0.1.0.tgz",
     "@tanstack/db": "0.15.1",
     "@tanstack/query-db-collection": "1.4.7",
     "@tanstack/react-db": "0.5.11",
@@ -48,7 +49,7 @@
     "@tiptap/starter-kit": "^3.32.0",
     "@tiptap/suggestion": "3.32.0",
     "@xyflow/react": "12.12.0",
-    "better-auth": "1.7.14",
+    "better-auth": "1.7.16",
     "class-variance-authority": "^0.7.1",
     "clsx": "2.1.1",
     "cmdk": "^1.1.1",
@@ -58,6 +59,7 @@
     "drizzle-orm": "0.45.4",
     "effect": "4.0.5",
     "elkjs": "^0.12.0",
+    "jose": "6.2.3",
     "libavoid-js": "0.4.5",
     "lucide-react": "1.61.0",
     "pg": "8.23.1",
@@ -66,7 +68,7 @@
     "react-day-picker": "^10.0.2",
     "react-dom": "19.3.1",
     "react-markdown": "^10.1.0",
-    "react-router-dom": "7.18.4",
+    "react-router-dom": "7.18.5",
     "recharts": "3.10.1",
     "remark-gfm": "^4.0.1",
     "tailwind-merge": "3.7.0",
@@ -82,7 +84,7 @@
     "@types/react-dom": "19.3.0",
     "@vitejs/plugin-react": "6.1.2",
     "tailwindcss": "4.3.3",
-    "vite": "8.3.5",
+    "vite": "8.3.7",
     "vitest": "5.0.5"
   }
 }

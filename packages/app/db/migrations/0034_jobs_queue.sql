@@ -1,6 +1,6 @@
 -- The durable job queue (see schema.ts `jobs`). Blob deletions move onto it:
 -- every still-queued `blob_deletions` row becomes a pending `blob.delete` job
--- here, and 0034 drops the old table.
+-- here, and 0035 drops the old table.
 CREATE TABLE "jobs" (
 	"id" bigserial PRIMARY KEY NOT NULL,
 	"org_id" text,

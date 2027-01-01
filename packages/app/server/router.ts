@@ -19,6 +19,7 @@ import {
   upsertGoogleCalendarEvent,
 } from "./google"
 import { attachmentSecurityHeaders } from "./headers"
+import { refusal } from "./idpRoles"
 import {
   closeLinearIssueForRequest,
   handleLinearWebhook,
@@ -442,6 +443,14 @@ export const handleApi = async (req: Request): Promise<Response | null> => {
   if (seg[1] === "org" && seg[2] === "members" && seg[3] && seg[4] === "role" && m === "POST") {
     const org = await resolveOwner(req)
     if (!org.ok) return Response.json({ error: org.code }, { status: org.status })
+
+    // ROLES FROM THE IDP: the owner tier always follows the IdP.
+    const refused = await refusal({ what: "setMemberRole", actor: org.actor, targetId: seg[3] })
+    if (refused)
+      return Response.json(
+        { error: refused.code, message: refused.message },
+        { status: refused.status },
+      )
 
     const body = (await req.json().catch(() => null)) as { role?: string } | null
     const next = body?.role

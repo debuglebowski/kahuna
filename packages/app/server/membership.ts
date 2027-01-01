@@ -1,5 +1,6 @@
 import { Effect } from "effect"
 import { AccessRoleService } from "#engine"
+import { idpManaged } from "./idpRoles"
 import { runEngineOrThrow, systemScope } from "./runtime"
 
 /**
@@ -45,6 +46,10 @@ export const syncMembershipRole = async (
   userId: string,
   role: string,
 ): Promise<void> => {
+  // ROLES FROM THE IDP (idpRoles.ts): the IdP is the only source, so nobody lands
+  // anywhere by auto-assign — not even the founding owner. Roles arrive with a
+  // verified IdP sign-in. Read from the env before boot finishes: fails closed.
+  if (await idpManaged()) return
   await runEngineOrThrow(
     systemScope(orgId, "system:membership-sync"),
     Effect.gen(function* () {

@@ -3427,6 +3427,10 @@ export class KahunaRpcs extends RpcGroup.make(
        *  role, ordering their roles, and editing their personal overrides are all
        *  "may manage permissions", not "may administer the org". */
       canConfigureRoles: Schema.Boolean,
+      /** Roles come from the identity provider (operator config,
+       *  `IDP_ROLES_ENABLED`): who holds which people role, and owner vs member,
+       *  cannot be changed in the app. */
+      rolesManagedByIdp: Schema.Boolean,
     }),
     error: RpcError,
   }),

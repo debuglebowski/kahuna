@@ -54,6 +54,7 @@ import { auth } from "./auth"
 import { clayStatus, connectClay, disconnectClay } from "./clay"
 import { pool } from "./db"
 import { disconnectGoogle, googleStatus, startGoogleConnect } from "./google"
+import { idpManaged, idpSessionGate, refusal } from "./idpRoles"
 import { integrationSettingsState, updateIntegrationSettings } from "./integrationSettings"
 import * as integrations from "./integrations/api"
 import {
@@ -121,6 +122,13 @@ const authenticate = (options: {
         new RpcError({ code: "UNAUTHENTICATED", message: "Not signed in", status: 401 }),
       )
     }
+    // ROLES FROM THE IDP: the session must carry current, ≤ interval-old role
+    // evidence (idpRoles.ts). A no-op with the mode off.
+    const gate = yield* Effect.promise(() => idpSessionGate(session.session.id, session.user.id))
+    if (!gate.ok)
+      return yield* Effect.fail(
+        new RpcError({ code: gate.code, message: gate.message, status: gate.status }),
+      )
     const orgId = session.session.activeOrganizationId
     if (!orgId) {
       return yield* Effect.fail(
@@ -357,6 +365,43 @@ const resyncMembers = () =>
 
 const as = <A>(eff: Effect.Effect<unknown, unknown, OrgContext | EngineServices>) =>
   mapErr(eff) as Effect.Effect<A, RpcError, OrgContext | EngineServices>
+
+/**
+ * ROLES FROM THE IDP (idpRoles.ts): with the mode on, who holds which people role is
+ * the IdP's call, so the app refuses to change it — after the permission gate, so a
+ * caller who could not have made the change anyway still reads FORBIDDEN. Automation
+ * actors and automation roles are not the IdP's business and pass.
+ */
+const refuseIfIdpManaged = (
+  what: string,
+  target: { readonly userId?: string; readonly roleId?: string },
+): Effect.Effect<void, RpcError, OrgContext | EngineServices> =>
+  Effect.gen(function* () {
+    if (!(yield* Effect.promise(idpManaged))) return
+    const scope = yield* OrgContext
+    if (target.roleId) {
+      const roles = yield* as<ReadonlyArray<AccessRole>>(uc.listRoles())
+      if (roles.find((r) => r.id === target.roleId)?.kind === "automation") return
+    }
+    const refused = yield* Effect.promise(() =>
+      refusal({ what, actor: scope.actor, targetId: target.userId }),
+    )
+    if (refused)
+      return yield* Effect.fail(
+        new RpcError({ code: refused.code, message: refused.message, status: refused.status }),
+      )
+  })
+
+/** `adminOn("configure", role)` for a change to who holds which role. */
+const roleHolding = <A>(
+  what: string,
+  target: { readonly userId?: string; readonly roleId?: string },
+  eff: Effect.Effect<unknown, unknown, OrgContext | EngineServices>,
+) =>
+  requireAction("configure", { type: "role" }).pipe(
+    Effect.andThen(refuseIfIdpManaged(what, target)),
+    Effect.andThen(as<A>(eff)),
+  )
 
 /**
  * Enforce that every `user`-kind field value is a real member of the org. The
@@ -1171,6 +1216,7 @@ const HandlersLive = ServerRpcs.toLayer(
           isOwner: scope.role === "owner",
           canConfigure: has("org"),
           canConfigureRoles: has("role"),
+          rolesManagedByIdp: yield* Effect.promise(idpManaged),
         }
       }),
     roleHolders: ({ roleId }) =>
@@ -1180,9 +1226,9 @@ const HandlersLive = ServerRpcs.toLayer(
         uc.roleHolders(roleId),
       ),
     reassignRoleHolders: ({ fromRoleId, toRoleId }) =>
-      adminOn<{ readonly moved: number }>(
-        "configure",
-        { type: "role" },
+      roleHolding<{ readonly moved: number }>(
+        "reassignRoleHolders",
+        { roleId: fromRoleId },
         uc.reassignRoleHolders({ fromRoleId, toRoleId }),
       ),
     createRole: ({ name, description, kind, startFrom }) =>
@@ -1200,21 +1246,21 @@ const HandlersLive = ServerRpcs.toLayer(
     deleteRole: ({ id }) =>
       adminOn<{ readonly id: string }>("configure", { type: "role" }, uc.deleteRole(id)),
     assignRole: ({ roleId, userId }) =>
-      adminOn<{ readonly ok: boolean }>(
-        "configure",
-        { type: "role" },
+      roleHolding<{ readonly ok: boolean }>(
+        "assignRole",
+        { userId },
         uc.assignRole(roleId, userId),
       ),
     unassignRole: ({ roleId, userId }) =>
-      adminOn<{ readonly ok: boolean }>(
-        "configure",
-        { type: "role" },
+      roleHolding<{ readonly ok: boolean }>(
+        "unassignRole",
+        { userId },
         uc.unassignRole(roleId, userId),
       ),
     reorderMemberRoles: ({ userId, roleIds }) =>
-      adminOn<{ readonly ok: boolean }>(
-        "configure",
-        { type: "role" },
+      roleHolding<{ readonly ok: boolean }>(
+        "reorderMemberRoles",
+        { userId },
         uc.reorderMemberRoles(userId, roleIds),
       ),
     ensurePersonalRole: ({ userId }) =>

@@ -1,7 +1,7 @@
 import { sso } from "@better-auth/sso"
 import { betterAuth } from "better-auth"
 import { drizzleAdapter } from "better-auth/adapters/drizzle"
-import { APIError, createAuthMiddleware } from "better-auth/api"
+import { APIError, createAuthMiddleware, getSessionFromCtx } from "better-auth/api"
 import { organization } from "better-auth/plugins"
 import { asc, eq } from "drizzle-orm"
 import * as schema from "#db"
@@ -24,6 +24,19 @@ import {
   joinDeploymentOrg,
   SSO_MFA_REQUIRED,
 } from "./deploymentIdp"
+import {
+  bindSession,
+  denyLogin,
+  establishLogin,
+  idpManaged,
+  idpRoleConfig,
+  idpSessionGate,
+  loginDenial,
+  refusal,
+  refusePassword,
+  SSO_NO_MAPPED_ROLE,
+  verifyIdToken,
+} from "./idpRoles"
 import { syncMembershipRole } from "./membership"
 import { runEngineOrThrow, systemScope } from "./runtime"
 import { clientIp, securityEvent, subjectRef } from "./securityLog"
@@ -167,6 +180,89 @@ const resyncIntegrations = async (orgId: string) => {
   await resyncOrg(orgId)
 }
 
+/**
+ * ROLES FROM THE IDP, the refusal half (idpRoles.ts). Runs in `validateUserInfo`, so
+ * BEFORE the plugin creates, links or signs anyone in: a verified claim that maps to
+ * no role leaves no session behind. What the person held is still taken away —
+ * removing the last role at the IdP must not leave it usable from an open session.
+ */
+const refuseUnmappedRoles = async (
+  email: string,
+  claims: Readonly<Record<string, unknown>> | undefined,
+  ctx: { readonly headers?: Headers } | undefined,
+): Promise<{ error: string; errorDescription: string } | undefined> => {
+  const reason = loginDenial(claims)
+  if (!reason) return
+  await denyLogin(claims, reason, email ? subjectRef(email) : "unknown")
+  securityEvent({
+    event: "auth.signin",
+    outcome: "denied",
+    reason: SSO_NO_MAPPED_ROLE,
+    subjectRef: email ? subjectRef(email) : undefined,
+    ip: clientIp(ctx?.headers),
+    targetKind: "sso_provider",
+    targetId: DEPLOYMENT_IDP_PROVIDER_ID,
+    route: "GET /api/auth/sso/callback",
+    detail: { method: "sso" },
+  })
+  return {
+    error: SSO_NO_MAPPED_ROLE,
+    errorDescription: "Your identity provider grants you no role in this app.",
+  }
+}
+
+/**
+ * ROLES FROM THE IDP, the sign-in half: verify the ID token the plugin just received
+ * (signature, issuer, audience — idpRoles.ts `verifyIdToken`, not a decode), then
+ * reconcile roles and persist the evidence and refresh token. Throws, failing the
+ * sign-in, on anything short of fresh mapped evidence.
+ */
+const establishIdpRoles = async (
+  userId: string,
+  idToken: string | undefined,
+  refreshToken: string | undefined,
+): Promise<void> => {
+  if (!idpRoleConfig()) {
+    // Off here but on in the database (a replica not yet rolled): refuse rather
+    // than mint a session this deployment would not honour.
+    if (await idpManaged()) throw new APIError("FORBIDDEN", { code: SSO_NO_MAPPED_ROLE })
+    return
+  }
+  try {
+    if (!idToken) throw new Error("no ID token")
+    await establishLogin(userId, await verifyIdToken(idToken), refreshToken)
+  } catch {
+    throw new APIError("FORBIDDEN", {
+      code: SSO_NO_MAPPED_ROLE,
+      message: "Your identity provider grants you no role in this app.",
+    })
+  }
+}
+
+/** BetterAuth endpoints that must work WITHOUT a managed session. */
+const IDP_GATE_EXEMPT = (path: string): boolean =>
+  path === "/sign-in/sso" ||
+  path === "/sign-in/email" ||
+  path === "/sign-out" ||
+  path.startsWith("/sso/callback") ||
+  path === "/ok" ||
+  path === "/error"
+
+/**
+ * BetterAuth's generic provider-token routes. They would spend or expose IdP tokens
+ * outside the per-person serialization `revalidate` relies on; in managed mode the
+ * adapter is the ONE refresh authority (idpRoles.ts `clearAccountTokens`).
+ */
+const PROVIDER_TOKEN_PATHS = new Set(["/refresh-token", "/get-access-token", "/account-info"])
+
+/** BetterAuth org endpoints that change the owner tier. */
+const MEMBERSHIP_ROLE_PATHS = new Set([
+  "/organization/update-member-role",
+  "/organization/add-member",
+  "/organization/create-invitation",
+  "/organization/accept-invitation",
+])
+
 export const auth = betterAuth({
   database: withSsoSecretEncryption(drizzleAdapter(db, { provider: "pg", schema })),
   // Sign-IN only. Self-serve sign-up is closed because this deploys internally:
@@ -203,11 +299,12 @@ export const auth = betterAuth({
     // The plugin turns the rejection into a redirect carrying `?error=<code>`,
     // which the sign-in page shows. Providers registered in Settings are not
     // gated: their claims are whatever that IdP chose to send.
-    validateUserInfo: ({ user, source }, ctx) => {
+    validateUserInfo: async ({ user, source }, ctx) => {
       if (source.method !== "sso-oidc" || source.sso?.providerId !== DEPLOYMENT_IDP_PROVIDER_ID)
         return
-      if (idTokenHasMfa(source.sso.profile)) return
       const email = typeof user.email === "string" ? user.email : ""
+      if (idTokenHasMfa(source.sso.profile))
+        return refuseUnmappedRoles(email, source.sso.profile, ctx)
       securityEvent({
         event: "auth.signin",
         outcome: "denied",
@@ -261,6 +358,22 @@ export const auth = betterAuth({
     before: createAuthMiddleware(async (ctx) => {
       if (ctx.path === "/sign-in/email") {
         const email = typeof ctx.body?.email === "string" ? ctx.body.email : ""
+        // ROLES FROM THE IDP: SSO only, no owner fallback. Recovery is server
+        // administration (docs/sso-rollout.md).
+        if (await refusePassword(email ? subjectRef(email) : "unknown")) {
+          securityEvent({
+            event: "auth.signin",
+            outcome: "denied",
+            reason: "PASSWORD_SIGN_IN_DISABLED",
+            subjectRef: email ? subjectRef(email) : undefined,
+            ip: clientIp(ctx.headers),
+            detail: { method: "password", idpRoles: true },
+          })
+          throw new APIError("FORBIDDEN", {
+            code: "PASSWORD_SIGN_IN_DISABLED",
+            message: "Sign in through your identity provider.",
+          })
+        }
         if (!(await passwordSignInAllowed(email))) {
           securityEvent({
             event: "auth.signin",
@@ -276,6 +389,35 @@ export const auth = betterAuth({
           })
         }
         return
+      }
+
+      // ROLES FROM THE IDP: BetterAuth's own endpoints are reached without our
+      // routes, so they get the same session gate and the same refusal of
+      // membership-tier changes as rpc.ts / router.ts.
+      if (PROVIDER_TOKEN_PATHS.has(ctx.path) && (await idpManaged()))
+        throw new APIError("FORBIDDEN", {
+          code: "IDP_TOKENS_MANAGED",
+          message: "Identity provider tokens are managed by the server.",
+        })
+
+      // HTTP only: server-side `auth.api.*` calls (session.ts, rpc.ts) apply the
+      // gate themselves and must get the session back to do it.
+      if (ctx.request && !IDP_GATE_EXEMPT(ctx.path)) {
+        if (MEMBERSHIP_ROLE_PATHS.has(ctx.path)) {
+          const caller = await getSessionFromCtx(ctx).catch(() => null)
+          const refused = await refusal({ what: ctx.path, actor: caller?.user.id ?? "unknown" })
+          if (refused)
+            throw new APIError("CONFLICT", { code: refused.code, message: refused.message })
+        }
+        const current = await getSessionFromCtx(ctx).catch(() => null)
+        if (current) {
+          const gate = await idpSessionGate(current.session.id, current.user.id)
+          if (!gate.ok)
+            throw new APIError(gate.status === 503 ? "SERVICE_UNAVAILABLE" : "UNAUTHORIZED", {
+              code: gate.code,
+              message: gate.message,
+            })
+        }
       }
 
       // The deployment IdP's endpoints and org are bound late; both the redirect
@@ -317,6 +459,16 @@ export const auth = betterAuth({
     // it never alters the response. See authAudit.ts / docs/security-logging.md.
     after: createAuthMiddleware(async (ctx) => {
       auditAuthResponse(ctx)
+      // ROLES FROM THE IDP: bind the session a verified deployment-IdP sign-in just
+      // minted to the current epoch. Without this row the gate refuses it.
+      // (`ctx.path` is the route pattern, `/sso/callback/:providerId`.)
+      if (
+        ctx.path.startsWith("/sso/callback") &&
+        ctx.params?.providerId === DEPLOYMENT_IDP_PROVIDER_ID
+      ) {
+        const minted = ctx.context.newSession
+        if (minted) await bindSession(minted.session.id, minted.user.id)
+      }
     }),
   },
   databaseHooks: {
@@ -411,8 +563,9 @@ export const auth = betterAuth({
       organizationProvisioning: {
         disabled: false,
         // Everyone arrives as a plain member; promotion is a deliberate act in
-        // Settings → Members. No IdP-group → role mapping, so a change on the
-        // IdP side can never silently grant someone admin here.
+        // Settings → Members. Roles come from the IdP ONLY when the operator turns
+        // that on for the deployment IdP (`IDP_ROLES_ENABLED`, idpRoles.ts) —
+        // never for a provider an owner registered in Settings.
         defaultRole: "member",
         // Used for its SIDE EFFECT as much as its return value. Membership and
         // ACCESS are two tables (see membership.ts): the SSO plugin writes the
@@ -450,7 +603,7 @@ export const auth = betterAuth({
       // cookie was set). Left in place on purpose: deleting it would risk
       // deleting a real member whose IdP identity merely failed the check.
       provisionUserOnEveryLogin: true,
-      provisionUser: async ({ user, provider }) => {
+      provisionUser: async ({ user, provider, token }) => {
         const domain = emailDomain(user.email)
         if (!domain || !domainMatches(domain, provider.domain)) {
           securityEvent({
@@ -469,7 +622,10 @@ export const auth = betterAuth({
         }
         // The deployment IdP carries no organizationId, so the plugin's own
         // provisioning (and `getRole` above) skips it. See deploymentIdp.ts.
-        if (provider.providerId === deploymentIdp?.providerId) await joinDeploymentOrg(user.id)
+        if (provider.providerId === deploymentIdp?.providerId) {
+          await joinDeploymentOrg(user.id)
+          await establishIdpRoles(user.id, token?.idToken, token?.refreshToken)
+        }
       },
     }),
   ],

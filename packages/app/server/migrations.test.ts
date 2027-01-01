@@ -160,10 +160,10 @@ describe("migrations", () => {
     const first = await inspect(url)
 
     // Exact count, not a truthiness check: a partially-applied baseline would
-    // pass `> 0`. 69 tables + the instance_state_readable view (org_settings
-    // from 0030 is the 67th; attachment_versions + blob_deletions from 0032; jobs
-    // from 0033 replaced blob_deletions, dropped in 0034; the four generic
-    // integration_* tables from 0035; linear_issue + linear_webhook_event dropped in 0036; google_calendar_event in 0037; integration_pending_change + integration_conflict from 0038; zero_connection from 0039; integration_pick from 0041).
+    // pass `> 0`. 72 tables + the instance_state_readable view (org_settings
+    // from 0030 is the 67th; the three idp_role_* tables from 0032; attachment_versions + blob_deletions from 0033; jobs
+    // from 0034 replaced blob_deletions, dropped in 0035; the four generic
+    // integration_* tables from 0036; linear_issue + linear_webhook_event dropped in 0037; google_calendar_event in 0038; integration_pending_change + integration_conflict from 0039; zero_connection from 0040; integration_pick from 0042).
     // (56 + automations + automation_runs from 0001, + the four access-control
     // tables from 0004: access_roles, access_role_actors, access_rules,
     // access_policy_versions, + bauth_sso_provider and org_auth_settings from
@@ -171,7 +171,7 @@ describe("migrations", () => {
     // `access_defaults` arrived in 0008 and was dropped again in 0020 — the "All"
     // row of a permissions pane is a real blanket rule, which is what the template
     // was standing in for.)
-    expect(first.tableCount).toBe(75)
+    expect(first.tableCount).toBe(78)
     expect(first.hasAuthTable).toBe(true)
     expect(first.hasEngineTable).toBe(true)
     expect(first.ledgerRows).toBe(EXPECTED_LEDGER_ROWS)

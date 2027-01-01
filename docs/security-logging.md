@@ -47,7 +47,7 @@ cannot forge a second line. The emitter never throws.
 
 | Event | Outcomes | Notes |
 |---|---|---|
-| `auth.signin` | success, failure, denied | `detail.method` is `password` or `sso`. SSO is logged at the callback, where the session is minted. `denied` reasons: `PASSWORD_SIGN_IN_DISABLED`, `SSO_DOMAIN_NOT_ALLOWED`. |
+| `auth.signin` | success, failure, denied | `detail.method` is `password` or `sso`. SSO is logged at the callback, where the session is minted. `denied` reasons: `PASSWORD_SIGN_IN_DISABLED`, `SSO_DOMAIN_NOT_ALLOWED`, `SSO_MFA_REQUIRED`, `SSO_NO_MAPPED_ROLE` (roles from the IdP: no mapped role). |
 | `auth.sso.initiated` | success, failure, denied | Redirect to the IdP started. `denied`: `SSO_DISABLED`. |
 | `auth.signout` | success | |
 | `auth.password.*` | success, failure | `change_password`, `set_password`, `reset_password`, `request_password_reset`. |
@@ -73,6 +73,7 @@ cannot forge a second line. The emitter never throws.
 | `access.role.created`, `.updated`, `.deleted`, `.assigned`, `.unassigned` | `targetId` is the user for assignments, else the role. |
 | `access.rule.added`, `.updated`, `.removed`, `access.role_rules.replaced` | `targetId` is the rule or role. |
 | `access.member_roles.reordered`, `access.personal_role.ensured`, `access.role_holders.reassigned` | |
+| `idp_roles.granted`, `idp_roles.revalidated`, `idp_roles.denied`, `idp_roles.local_change_refused`, `idp_roles.activation` | Roles from the identity provider (`IDP_ROLES_ENABLED`), in the shared contract's shape rather than the fields above: `service` (`kahuna`), `actor`, `subject` (user id; for a refused password or unknown identity, a keyed hash), `source` (`oidc`, `local`, `activation`), `previousGrants`, `newGrants` (sorted targets: role keys or ids, `owner`), `reason` (static code, e.g. `login`, `verified`, `no_mapped_role`, `invalid_claim`, `refresh_failed`, `missing_id_token`, `stale_evidence`, `session_not_in_epoch`, `config_mismatch`, `password_sign_in_disabled`, the refused call's name, `activated`, `config_changed`, `deactivated`). Plus `outcome`. Never a token or claim. |
 | `member.left`, `invitation.*`, `org.updated`, `org.deleted` | When called directly on `/api/auth/organization/*`. |
 | `org.created`, `org.updated`, `org.purged` | Provisioning, rename or logo change, deletion. |
 
